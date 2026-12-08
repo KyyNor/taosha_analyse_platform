@@ -6,7 +6,6 @@ mv ../$bak_path/frontend/node_modules frontend/
 mv ../$bak_path/frontend/.env frontend/
 
 
-
 # 启动后端
 source .venv/bin/activate
 cd backend
@@ -19,8 +18,6 @@ npm run build
 npm run start
 
 nohup npm run start & disown
-
-nohup ./local-ai-v3.7.0-linux-amd64 run --address=:58080 &
 
 使用pyspark前提：
 1、新建bdspk用户，bigdata组
@@ -35,6 +32,6 @@ export PYTHONPATH=$SPARK_HOME/python:$SPARK_HOME/python/lib/py4j-*.zip:$PYTHONPA
 
 
 安装tar gz包的时候会尝试在独立环境中构建，但是因为未连接互联网因此无法构建独立环境，可以加--no-build-isolation直接使用当前环境构建
-uv pip install ../emb_wheels/* --no-build-isolation
+uv pip install ../wheels/* --no-build-isolation
 
-python scripts/generate_token.py --user-id "test001" --user-name "测试用户" --branch-no "DEPT001" --branch-name "技术部" --role-id-list "淘沙管理员" --expire-hours 24
+python backend/scripts/generate_token.py --user-id "test001" --user-name "测试用户" --branch-no "DEPT001" --branch-name "技术部" --role-id-list "淘沙管理员" --expire-hours 24
