@@ -19,11 +19,12 @@ from schemas.fraudhunter.system_config import (
     SystemConfigResponse,
     SystemConfigListResponse,
     ExcelParseResponse,
+    ProvinceCardBinRequest,
+    VictimEntryRequest,
 )
 from services.fraudhunter.system_config_service import SystemConfigManager
 from services.fraudhunter.province_card_bin_service import ProvinceCardBinExistsError, ProvinceCardBinService
 from services.fraudhunter.victim_entry_service import VictimAccountExistsError, VictimEntryService
-from api.endpoint_models import ProvinceCardBinRequest, VictimEntryRequest
 from utils.logger import logger
 
 

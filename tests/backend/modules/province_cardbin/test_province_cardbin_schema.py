@@ -38,7 +38,7 @@ _backend_root = Path(__file__).parents[4] / "backend"
 if str(_backend_root) not in sys.path:
     sys.path.insert(0, str(_backend_root))
 
-from api.endpoint_models import ProvinceCardBinRequest  # noqa: E402
+from schemas.fraudhunter.system_config import ProvinceCardBinRequest  # noqa: E402
 
 
 def _load_service_module(monkeypatch):

@@ -104,7 +104,7 @@ def sample_trend_request_factory():
 @pytest.fixture
 def sample_cardbin_request_factory():
     """提供合法的 ProvinceCardBinRequest 实例。"""
-    from api.endpoint_models import ProvinceCardBinRequest
+    from schemas.fraudhunter.system_config import ProvinceCardBinRequest
 
     def make(
         card_bin: str = "622202",

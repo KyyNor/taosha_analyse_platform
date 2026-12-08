@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import and_
 from models.permission_models import SystemEntity, SystemPage, SystemPermission, SystemLoginRecord, EntityType
 from utils.logger import logger
+from utils.page_path_catalog import load_page_path_whitelist
 
 
 class PermissionRepository:
@@ -68,15 +69,18 @@ class PermissionRepository:
     
     def get_all_pages(self) -> List[SystemPage]:
         """获取所有页面"""
-        return self.db.query(SystemPage).all()
+        allowed_paths = load_page_path_whitelist()
+        return [page for page in self.db.query(SystemPage).all() if page.path in allowed_paths]
 
     def get_pages_by_parent_id(self, parent_id: Optional[str]) -> List[SystemPage]:
         """根据parent_id查询子页面"""
+        allowed_paths = load_page_path_whitelist()
         if parent_id is None:
             # 查询根页面（parent_id为NULL）
-            return self.db.query(SystemPage).filter(SystemPage.parent_id.is_(None)).all()
+            pages = self.db.query(SystemPage).filter(SystemPage.parent_id.is_(None)).all()
         else:
-            return self.db.query(SystemPage).filter(SystemPage.parent_id == parent_id).all()
+            pages = self.db.query(SystemPage).filter(SystemPage.parent_id == parent_id).all()
+        return [page for page in pages if page.path in allowed_paths]
 
     def create_page(self, page: SystemPage) -> SystemPage:
         """创建页面"""
@@ -117,7 +121,8 @@ class PermissionRepository:
         permissions = self.db.query(SystemPermission).join(SystemPage).filter(
             SystemPermission.entity_id.in_(entity_ids)
         ).all()
-        return {permission.page.path for permission in permissions}
+        allowed_paths = load_page_path_whitelist()
+        return {permission.page.path for permission in permissions if permission.page.path in allowed_paths}
     
     def create_permission(self, permission: SystemPermission) -> SystemPermission:
         """创建权限"""

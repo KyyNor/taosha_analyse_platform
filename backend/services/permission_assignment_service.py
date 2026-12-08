@@ -10,6 +10,7 @@ from models.permission_models import SystemEntity, SystemPage, SystemPermission,
 from repositories.permission_repository import PermissionRepository
 from services.permission_service import EntityService
 from utils.logger import logger
+from utils.page_path_catalog import load_page_path_whitelist
 import uuid
 
 
@@ -51,11 +52,12 @@ class PermissionAssignmentService:
         """
         try:
             permissions = self.repo.get_permissions_by_entity_id(entity_id)
+            allowed_paths = load_page_path_whitelist()
             pages = []
             
             for permission in permissions:
                 page = self.repo.get_page_by_id(permission.page_id)
-                if page:
+                if page and page.path in allowed_paths:
                     pages.append(page)
             
             return pages

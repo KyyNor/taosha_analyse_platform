@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { MetadataTable } from "@/components/ui/MetadataTable";
-import { getProvinceCardBins, updateProvinceCardBin, ProvinceCardBinRecord } from "@/lib/services/metadataService";
+import { getProvinceCardBins, updateProvinceCardBin, ProvinceCardBinRecord } from "@/lib/services/fraudhunter/systemConfigService";
 import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";

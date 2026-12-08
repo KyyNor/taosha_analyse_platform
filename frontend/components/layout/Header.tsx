@@ -36,8 +36,6 @@ type DropdownNavItem = Extract<NavItem, { type: 'dropdown' }>;
 
 // 完整的导航菜单配置，包含所有功能
 const allNavItems: NavItem[] = [
-  { type: 'link', href: "/agent", label: "Agent", requiredPath: "/agent" },
-  { type: 'link', href: "/deepagents", label: "DeepAgents", requiredPath: "/deepagents" },
   {
     type: 'dropdown',
     label: "猎诈",
@@ -65,18 +63,6 @@ const allNavItems: NavItem[] = [
   },
   {
     type: 'dropdown',
-    label: "元数据",
-    items: [
-      { type: 'link', href: "/metadata/tables", label: "数据表", requiredPath: "/metadata/tables" },
-      { type: 'link', href: "/metadata/relations", label: "关系", requiredPath: "/metadata/relations" },
-      { type: 'link', href: "/metadata/glossary", label: "术语表", requiredPath: "/metadata/glossary" },
-      { type: 'link', href: "/metadata/knowledge", label: "知识库", requiredPath: "/metadata/knowledge" },
-      { type: 'link', href: "/metadata/prompt-templates", label: "提示模板", requiredPath: "/metadata/prompt-templates" },
-      { type: 'link', href: "/metadata/fine-reports", label: "帆软报表", requiredPath: "/metadata/fine-reports" }
-    ]
-  },
-  {
-    type: 'dropdown',
     label: "系统管理",
     items: [
       { type: 'group', label: "权限管理" },
@@ -86,9 +72,6 @@ const allNavItems: NavItem[] = [
       { type: 'separator' },
       { type: 'group', label: "系统监控" },
       { type: 'link', href: "/admin/login-records", label: "登录记录", requiredPath: "/admin/login-records" },
-      { type: 'separator' },
-      { type: 'group', label: "公共服务" },
-      { type: 'link', href: "/common-services/ocr", label: "OCR识别", requiredPath: "/common-services/ocr" }
     ]
   }
 ];
@@ -266,7 +249,7 @@ export default function Header() {
   return (
     <header className="sticky top-0 z-40 w-full border-b bg-background/80 backdrop-blur">
       <div className="mx-auto max-w-screen-2xl px-6 h-14 flex items-center justify-between">
-        <Link href="/agent" className="font-semibold text-lg">淘沙分析平台</Link>
+        <Link href="/fraudhunter/alert-control-records" className="font-semibold text-lg">淘沙分析平台</Link>
         <div className="flex items-center gap-4">
           <NavigationMenu>
             <NavigationMenuList className="flex items-center gap-1">
