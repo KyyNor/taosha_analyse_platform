@@ -10,6 +10,7 @@ from models.permission_models import SystemEntity, SystemPage, SystemPermission,
 from repositories.permission_repository import PermissionRepository
 from services.permission_service import EntityService
 from utils.logger import logger
+from utils.page_path_catalog import load_page_path_whitelist
 import uuid
 
 
@@ -51,11 +52,12 @@ class PermissionAssignmentService:
         """
         try:
             permissions = self.repo.get_permissions_by_entity_id(entity_id)
+            allowed_paths = load_page_path_whitelist()
             pages = []
             
             for permission in permissions:
                 page = self.repo.get_page_by_id(permission.page_id)
-                if page:
+                if page and page.path in allowed_paths:
                     pages.append(page)
             
             return pages
@@ -214,27 +216,35 @@ class PermissionAssignmentService:
             Dict: 权限摘要信息
         """
         try:
-            # 统计信息
-            total_entities = len(self.repo.get_entities_by_type(EntityType.DEPARTMENT) + 
-                               self.repo.get_entities_by_type(EntityType.ROLE))
-            total_pages = len(self.repo.get_all_pages())
-            total_permissions = len(self.db.query(SystemPermission).all())
-            
-            # 按类型统计实体
-            departments_count = len(self.repo.get_entities_by_type(EntityType.DEPARTMENT))
-            roles_count = len(self.repo.get_entities_by_type(EntityType.ROLE))
-            
+            # 统计信息（仅统计仍在 pages.yaml 白名单内的有效页面与对应权限，避免旧行导致覆盖率 > 1.0）
+            departments = self.repo.get_entities_by_type(EntityType.DEPARTMENT)
+            roles = self.repo.get_entities_by_type(EntityType.ROLE)
+            departments_count = len(departments)
+            roles_count = len(roles)
+            total_entities = departments_count + roles_count
+
+            active_pages = self.repo.get_all_pages()
+            active_page_ids = {page.id for page in active_pages}
+            total_pages = len(active_pages)
+
+            active_permissions = [
+                permission
+                for permission in self.db.query(SystemPermission).all()
+                if permission.page_id in active_page_ids
+            ]
+            total_permissions = len(active_permissions)
+
             # 统计有权限的实体数量
-            entities_with_permissions = len(set(
-                permission.entity_id 
-                for permission in self.db.query(SystemPermission).all()
-            ))
-            
+            entities_with_permissions = len({
+                permission.entity_id
+                for permission in active_permissions
+            })
+
             # 统计被分配权限的页面数量
-            pages_with_permissions = len(set(
-                permission.page_id 
-                for permission in self.db.query(SystemPermission).all()
-            ))
+            pages_with_permissions = len({
+                permission.page_id
+                for permission in active_permissions
+            })
             
             return {
                 "total_entities": total_entities,
@@ -266,8 +276,9 @@ class PermissionAssignmentService:
             bool: 是否复制成功
         """
         try:
-            # 获取源实体的权限
-            source_permissions = self.get_entity_permission_ids(source_entity_id)
+            # 获取源实体的有效权限（按白名单页面过滤，避免把已移除的旧页面权限复制到新实体）
+            active_page_ids = {page.id for page in self.repo.get_all_pages()}
+            source_permissions = self.get_entity_permission_ids(source_entity_id) & active_page_ids
             
             if not source_permissions:
                 logger.warning(f"源实体 {source_entity_id} 没有任何权限")
