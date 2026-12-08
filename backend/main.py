@@ -17,15 +17,9 @@ from fastapi.responses import JSONResponse
 
 from utils.config import settings
 from utils.worker_manager import get_worker_manager
-from api.metadata_routes import router as metadata_router
-from api.user_routes import router as user_router
-from api.agents_routes import router as agents_router
-from api.deepagents_routes import router as deepagents_router
 from api.entity_routes import router as entity_router
 from api.permission_routes import router as permission_router
 from api.login_record_routes import router as login_record_router
-from api.common_services_routes import router as common_services_router
-from api.knowledge_routes import router as knowledge_router
 from api.fraudhunter import (
     indicator_task_router,
     indicator_router,
@@ -39,9 +33,7 @@ from api.fraudhunter import (
     internal_wide_table_store_router,
     backend_compare_router,
 )
-from services.query_engine import get_query_engine
 from models.db_base import get_db_session
-from services.tracking_service.observability_service import initialize_observability
 
 # 全局变量：实时数据消费者实例
 _realtime_consumer = None
@@ -75,25 +67,18 @@ async def _start_scheduler_service(worker_index: int, worker_count: int):
     try:
         from services.scheduler import scheduler_service
         from services.scheduler.jobs import (
-            sync_all_wide_tables_job,
             generate_realtime_wide_table_job,
-            metadata_sync_job,
-            fine_report_sync_job,
-            vector_training_job,
             mysql_data_cleanup_job,
             postgres_data_cleanup_job,
             parquet_cleanup_job,
             dual_store_reconcile_job
         )
 
-        # 定义默认任务组（二维数组）
+        # 定义默认任务组（二维数组，离线宽表同步已改由 DolphinScheduler 执行）
         default_task_groups = [
             ['generate_realtime_wide_table_job'],                   # 组0：实时宽表生成
-            # ['offline_wide_table_sync'],                            # 组1：离线宽表同步
-            [], #  离线宽表同步 改到ds执行
-            ['fine_report_sync', 'metadata_sync'],                  # 组2：FineReport同步
             ['postgres_data_cleanup', 'mysql_data_cleanup', 'parquet_cleanup',
-             'dual_store_reconcile']                                 # 组3：数据清理 + 双写对账
+             'dual_store_reconcile']                                 # 组1：数据清理 + 双写对账
         ]
 
         # 获取当前worker分配的任务（轮询算法）
@@ -118,16 +103,8 @@ async def _start_scheduler_service(worker_index: int, worker_count: int):
 
         # 定义所有可注册的任务
         jobs_to_register = [
-            # ('offline_wide_table_sync', sync_all_wide_tables_job,
-            #  settings.scheduler_offline_wide_table_sync, '离线指标宽表同步', 'interval'),
             ('generate_realtime_wide_table_job', generate_realtime_wide_table_job,
              settings.scheduler_model_runner_interval, '实时指标宽表生成', 'interval'),
-            ('metadata_sync', metadata_sync_job,
-             settings.scheduler_metadata_sync_interval, '元数据同步', 'interval'),
-            ('fine_report_sync', fine_report_sync_job,
-             settings.scheduler_fine_report_sync_interval, 'FineReport报表同步', 'interval'),
-            ('vector_training', vector_training_job,
-             settings.scheduler_vector_training_interval, '向量数据库训练', 'interval'),
             ('postgres_data_cleanup', postgres_data_cleanup_job,
              settings.scheduler_postgres_data_cleanup_cron, 'PostgreSQL数据清理', 'cron'),
             ('mysql_data_cleanup', mysql_data_cleanup_job,
@@ -187,7 +164,7 @@ async def _start_scheduler_service(worker_index: int, worker_count: int):
 
 
 async def _initialize_system_services():
-    """初始化系统服务，包括向量数据库训练、元数据同步、可观测服务、PySpark
+    """初始化系统服务（实时数据消费者等单例服务）
 
     使用 filelock 确保在多worker环境下只运行一次，锁在服务运行期间持续持有
     """
@@ -258,22 +235,6 @@ async def lifespan(app: FastAPI):
         worker_index = _worker_manager.initialize(worker_count=settings.workers)
         logger.info(f"Worker序号分配完成: {worker_index + 1}/{settings.workers}")
 
-        # 初始化异步 Playwright 浏览器（每个worker都需要）
-        if not settings.fine_report_disable_browser_init:
-            logger.info("初始化异步 Playwright 浏览器...")
-            from services.agents.tools.fine_report_tools import get_async_browser_context
-            await get_async_browser_context()  # 初始化异步浏览器并建立登录会话
-            logger.info("异步 Playwright 浏览器初始化完成")
-        else:
-            logger.info("浏览器初始化已禁用，跳过异步 Playwright 浏览器初始化")
-
-        # 初始化查询引擎服务（每个worker都需要）
-        query_engine = get_query_engine()
-        logger.info(f"查询引擎初始化完成")
-        
-        # 初始化可观测性服务（外部追踪）
-        initialize_observability()
-
         # 初始化数据库表和页面同步
         try:
             logger.info("初始化数据库表...")
@@ -318,15 +279,6 @@ async def lifespan(app: FastAPI):
         # 启动统一调度服务（所有worker都会启动，通过任务分片决定注册哪些任务）
         await _start_scheduler_service(worker_index, settings.workers)
 
-        # 启动 DeepAgents 任务执行器（每个 worker 都需要启动）
-        try:
-            from services.agents.deepagents import get_task_runner
-            deepagents_runner = get_task_runner()
-            deepagents_runner.start()
-            logger.info("DeepAgents 任务执行器已启动")
-        except Exception as e:
-            logger.error(f"DeepAgents 任务执行器启动失败: {e}", exc_info=True)
-
         logger.info("=== 淘沙分析平台启动成功 ===")
         yield
 
@@ -345,15 +297,6 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.error(f"WorkerManager关闭失败: {e}", exc_info=True)
 
-        # 停止 DeepAgents 任务执行器
-        try:
-            from services.agents.deepagents import get_task_runner
-            deepagents_runner = get_task_runner()
-            deepagents_runner.stop()
-            logger.info("DeepAgents 任务执行器已停止")
-        except Exception as e:
-            logger.error(f"DeepAgents 任务执行器停止失败: {e}", exc_info=True)
-
         # 关闭统一调度服务
         try:
             from services.scheduler import scheduler_service
@@ -369,20 +312,6 @@ async def lifespan(app: FastAPI):
                 logger.info("实时数据消费服务已停止")
             except Exception as e:
                 logger.error(f"停止实时数据消费服务失败: {e}", exc_info=True)
-
-        # 清理异步 Playwright 浏览器（每个worker都需要清理）
-        if not settings.fine_report_disable_browser_init:
-            logger.info("清理异步 Playwright 浏览器...")
-            from services.agents.tools.fine_report_tools import cleanup_async_browser
-            await cleanup_async_browser()
-            logger.info("异步 Playwright 浏览器已清理")
-        else:
-            logger.info("浏览器初始化已禁用，跳过异步 Playwright 浏览器清理")
-
-        # 关闭查询引擎连接（每个worker都需要关闭）
-        query_engine = get_query_engine()
-        query_engine.close()
-        logger.info("查询引擎连接已关闭")
 
         # 释放启动锁（仅在持有锁的worker中执行）
         global _startup_lock
@@ -402,7 +331,7 @@ async def lifespan(app: FastAPI):
 # 创建FastAPI应用
 app = FastAPI(
     title=settings.app_name,
-    description="自然语言转SQL的AI+BI分析平台",
+    description="数据分析与猎诈风控平台（FraudHunter）",
     version=settings.app_version,
     debug=settings.debug,
     lifespan=lifespan
@@ -419,20 +348,10 @@ app.add_middleware(
 
 api_prefix = "/api/taosha/v1"
 
-# 注册 API 路由
-app.include_router(metadata_router, prefix=api_prefix)
-app.include_router(knowledge_router, prefix=f"{api_prefix}/knowledge", tags=["knowledge"])
-app.include_router(user_router, prefix=api_prefix)
-app.include_router(agents_router, prefix=api_prefix)
-app.include_router(deepagents_router, prefix=api_prefix)
-
 # 注册权限管理路由
 app.include_router(entity_router, prefix=api_prefix)
 app.include_router(permission_router, prefix=api_prefix)
 app.include_router(login_record_router, prefix=api_prefix)
-
-# 注册公共服务路由
-app.include_router(common_services_router, prefix=api_prefix)
 
 # 注册 FraudHunter 路由
 fraudhunter_prefix = f"{api_prefix}/fraudhunter"
@@ -476,7 +395,6 @@ def main():
     import uvicorn
 
     logger.info(f"启动 {settings.app_name} v{settings.app_version}")
-    logger.info(f"数据库路径: {settings.duckdb_path}")
 
     # 启动服务器
     uvicorn.run(
