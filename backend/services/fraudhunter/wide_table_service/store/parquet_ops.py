@@ -135,6 +135,14 @@ class ParquetOpsService:
             raise ParquetOpsError('INVALID_ARGUMENT', f"source_kind 非法: {source_kind!r}（staging/partition）")
         if expected_rows is not None and expected_rows < 0:
             raise ParquetOpsError('INVALID_ARGUMENT', f"expected_rows 非法: {expected_rows}")
+        if source_kind == 'partition':
+            # 正式表迁移一律直读当日规范物理分区；拒绝母表/非分区源与 staging/delta
+            from .pg_partition import PgPartitionError, ensure_partition_for_date
+
+            try:
+                ensure_partition_for_date(source_pg_table, etl_date)
+            except PgPartitionError as e:
+                raise ParquetOpsError('INVALID_ARGUMENT', str(e)) from e
         version_dir = self._version_dir(version_dir_name)
         final_dir = self._date_dir(version_dir, etl_date)
 
@@ -147,7 +155,8 @@ class ParquetOpsService:
                     rows, column_count = expected_rows, None
                 else:
                     rows, column_count, size_bytes = self.store.pull_pg_partition_to_parquet(
-                        source_pg_table, etl_date, final_dir, expected_rows=expected_rows,
+                        source_pg_table, etl_date, final_dir,
+                        expected_rows=expected_rows, direct_partition=True,
                     )
             except Exception as e:
                 translated = self._translate(e)

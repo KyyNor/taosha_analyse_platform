@@ -69,6 +69,7 @@ def _load_modules(monkeypatch, storage_path="/tmp/test_transfer_parquet"):
 
     _exec("base.py", "services.fraudhunter.wide_table_service.store.base")
     _exec("pg_store.py", "services.fraudhunter.wide_table_service.store.pg_store")
+    _exec("pg_partition.py", "services.fraudhunter.wide_table_service.store.pg_partition")
     duck_module = _exec(
         "duckdb_parquet_store.py",
         "services.fraudhunter.wide_table_service.store.duckdb_parquet_store",
@@ -94,6 +95,32 @@ class TestPullPgPartitionSql:
         assert "EXCLUDE (created_at)" in sql
         assert "COMPRESSION zstd" in sql
         assert "etl_date=2026-08-19.tmp/part-00000.parquet" in sql
+
+    def test_direct_partition_copy_has_no_date_filter(self, monkeypatch, tmp_path):
+        """both 直读：物理分区本身就是当日数据，COPY 不再带 etl_date 过滤"""
+        store, _ = _make_store(monkeypatch, tmp_path)
+
+        sql = store._build_partition_copy_sql(
+            "cust_wide_table_abcd1234_20260819", ETL,
+            tmp_path / "etl_date=2026-08-19.tmp", direct_partition=True,
+        )
+
+        assert "FROM pg_src.public.cust_wide_table_abcd1234_20260819" in sql
+        assert "WHERE" not in sql
+        assert "EXCLUDE (created_at)" in sql
+
+    def test_direct_partition_rejects_staging_or_wrong_date(self, monkeypatch, tmp_path):
+        store, _ = _make_store(monkeypatch, tmp_path)
+        with pytest.raises(Exception, match="staging"):
+            store._build_partition_copy_sql(
+                "_staging_cust_wide_table_abcd1234_20260819", ETL,
+                tmp_path / "tmp", direct_partition=True,
+            )
+        with pytest.raises(Exception, match="规范物理分区"):
+            store._build_partition_copy_sql(
+                "cust_wide_table_abcd1234_20260818", ETL,
+                tmp_path / "tmp", direct_partition=True,
+            )
 
 
 class TestPushParquetToPg:

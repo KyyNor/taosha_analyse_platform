@@ -74,6 +74,7 @@ def _load_duckdb_store(monkeypatch, storage_path="/tmp/test_wide_tables_parquet"
 
     _exec("base.py", "services.fraudhunter.wide_table_service.store.base")
     _exec("pg_store.py", "services.fraudhunter.wide_table_service.store.pg_store")
+    _exec("pg_partition.py", "services.fraudhunter.wide_table_service.store.pg_partition")
     duckdb_module = _exec(
         "duckdb_parquet_store.py",
         "services.fraudhunter.wide_table_service.store.duckdb_parquet_store",

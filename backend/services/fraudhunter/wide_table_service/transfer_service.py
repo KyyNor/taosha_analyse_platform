@@ -21,6 +21,14 @@ from models.fraudhunter.wide_table import (
 )
 from utils.logger import logger
 from .store.duckdb_parquet_store import DuckdbParquetStore
+from .store.pg_partition import (
+    PgPartitionError,
+    parse_etl_date,
+    resolve_physical_partition,
+    validate_identifier,
+    validate_version_hash,
+    version_table_name,
+)
 from .store.pg_store import PgWideTableStore
 
 
@@ -49,9 +57,14 @@ class WideTableTransferService:
         if direction not in ('pg2duckdb', 'duckdb2pg'):
             raise ValueError(f"不支持的互转方向: {direction}")
 
+        # 标识符/版本/日期在进入任何 SQL 之前统一校验（不安全输入直接拒绝）
+        validate_identifier(wide_table_name, 'wide_table_name')
+        validate_version_hash(version_hash)
+
         results = []
         for etl_date in etl_dates:
             try:
+                etl_date = parse_etl_date(etl_date)
                 if direction == 'pg2duckdb':
                     results.append(
                         self._transfer_pg_to_duckdb(
@@ -91,10 +104,6 @@ class WideTableTransferService:
         etl_date: date,
         overwrite: bool,
     ) -> Dict:
-        pg_table = f"{wide_table_name}_{version_hash[:8]}"
-        duck_version_dir = self._duck_store.version_dir(pg_table)
-        date_dir = self._duck_store.date_dir(pg_table, etl_date)
-
         with get_db_session() as db:
             source_snapshot = self._find_snapshot(
                 db, wide_table_name, version_hash, etl_date, 'postgresql'
@@ -106,6 +115,34 @@ class WideTableTransferService:
                     "detail": f"未找到postgresql侧ready快照 ({wide_table_name} {version_hash[:8]} {etl_date})",
                 }
 
+            # 以源快照的实际版本为准，定位当日规范物理分区；缺失/非法时跳过，不执行 COPY
+            try:
+                actual_version_hash = validate_version_hash(source_snapshot.version_hash)
+                pg_table = version_table_name(wide_table_name, actual_version_hash)
+                pg_partition = resolve_physical_partition(source_snapshot, etl_date)
+            except PgPartitionError as e:
+                return {
+                    "etl_date": str(etl_date),
+                    "status": "skipped",
+                    "detail": f"物理分区定位失败: {e}",
+                }
+
+            from utils.analyze_db_utils import AnalyzeDBPartitionManager
+
+            if not AnalyzeDBPartitionManager.table_exists(pg_partition):
+                logger.warning(
+                    f"[互转跳过] PG物理分区不存在: {pg_partition} "
+                    f"(wide_table={wide_table_name}, version={actual_version_hash}, date={etl_date})"
+                )
+                return {
+                    "etl_date": str(etl_date),
+                    "status": "skipped",
+                    "detail": f"源PG物理分区不存在: {pg_partition}",
+                }
+
+            duck_version_dir = self._duck_store.version_dir(pg_table)
+            date_dir = self._duck_store.date_dir(pg_table, etl_date)
+
             # 幂等：目标日期目录已存在则跳过
             if date_dir.exists() and not overwrite:
                 return {
@@ -115,12 +152,14 @@ class WideTableTransferService:
                 }
 
             target_snapshot = self._upsert_generating_snapshot(
-                db, wide_table_name, version_hash, etl_date, 'duckdb'
+                db, wide_table_name, actual_version_hash, etl_date, 'duckdb'
             )
 
         try:
             row_count, column_count, size_bytes = (
-                self._duck_store.pull_pg_partition_to_parquet(pg_table, etl_date, date_dir)
+                self._duck_store.pull_pg_partition_to_parquet(
+                    pg_partition, etl_date, date_dir, direct_partition=True,
+                )
             )
             with get_db_session() as db:
                 self._mark_snapshot_ready(
@@ -137,6 +176,7 @@ class WideTableTransferService:
                 "row_count": row_count,
                 "column_count": column_count,
                 "file_size_bytes": size_bytes,
+                "pg_partition": pg_partition,
                 "parquet_dir": str(date_dir),
             }
         except Exception as e:
@@ -156,10 +196,6 @@ class WideTableTransferService:
         keep_source: bool,
         overwrite: bool,
     ) -> Dict:
-        pg_table = f"{wide_table_name}_{version_hash[:8]}"
-        duck_version_dir = self._duck_store.version_dir(pg_table)
-        date_dir = self._duck_store.date_dir(pg_table, etl_date)
-
         with get_db_session() as db:
             source_snapshot = self._find_snapshot(
                 db, wide_table_name, version_hash, etl_date, 'duckdb'
@@ -170,6 +206,20 @@ class WideTableTransferService:
                     "status": "skipped",
                     "detail": f"未找到duckdb侧ready快照 ({wide_table_name} {version_hash[:8]} {etl_date})",
                 }
+
+            # 以源快照的实际版本与 Parquet 目录为准（不按调用方参数重新拼路径）
+            try:
+                actual_version_hash = validate_version_hash(source_snapshot.version_hash)
+                pg_table = version_table_name(wide_table_name, actual_version_hash)
+                version_dir = Path(source_snapshot.parquet_file_path)
+            except (PgPartitionError, TypeError) as e:
+                return {
+                    "etl_date": str(etl_date),
+                    "status": "skipped",
+                    "detail": f"源Parquet目录/版本定位失败: {e}",
+                }
+
+            date_dir = version_dir / f"etl_date={etl_date.strftime('%Y-%m-%d')}"
             if not date_dir.exists():
                 return {
                     "etl_date": str(etl_date),
@@ -177,10 +227,11 @@ class WideTableTransferService:
                     "detail": f"Parquet日期目录不存在: {date_dir}",
                 }
 
-            # 幂等：目标PG分区已有数据则跳过
+            # 幂等：目标PG物理分区已有数据则跳过（分区名按规范派生）
             from utils.analyze_db_utils import AnalyzeDBPartitionManager
+            from .store.pg_partition import partition_name_for_version_table
 
-            partition_name = f"{pg_table}_{etl_date.strftime('%Y%m%d')}"
+            partition_name = partition_name_for_version_table(pg_table, etl_date)
             if not overwrite and AnalyzeDBPartitionManager.table_exists(partition_name):
                 existing_rows = AnalyzeDBPartitionManager.count_partition_rows(partition_name)
                 if existing_rows and existing_rows > 0:
@@ -190,14 +241,14 @@ class WideTableTransferService:
                         "detail": f"目标PG分区已有 {existing_rows} 行（--overwrite 可重转）",
                     }
 
-            indicator_metadata = self._get_version_metadata(db, version_hash)
+            indicator_metadata = self._get_version_metadata(db, actual_version_hash)
             target_snapshot = self._upsert_generating_snapshot(
-                db, wide_table_name, version_hash, etl_date, 'postgresql'
+                db, wide_table_name, actual_version_hash, etl_date, 'postgresql'
             )
 
         try:
             row_count = self._duck_store.push_parquet_to_pg(
-                duck_version_dir, etl_date, pg_table, indicator_metadata
+                version_dir, etl_date, pg_table, indicator_metadata
             )
             with get_db_session() as db:
                 self._mark_snapshot_ready(
@@ -213,6 +264,7 @@ class WideTableTransferService:
                 "status": "transferred",
                 "row_count": row_count,
                 "pg_table": pg_table,
+                "pg_partition": partition_name,
             }
         except Exception as e:
             with get_db_session() as db:

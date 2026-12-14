@@ -184,7 +184,9 @@ class WideTableSyncService:
                     )
                 results.append(result)
                 if dual_write and store.name == 'postgresql':
-                    pg_source = self._pg_source_for_duckdb(result, pg_table_name, old_pg_table)
+                    pg_source = self._pg_source_for_duckdb(
+                        result, pg_table_name, old_pg_table, etl_date,
+                    )
 
             _total_elapsed = time.perf_counter() - _total_start
             logger.info(
@@ -273,20 +275,40 @@ class WideTableSyncService:
 
     @staticmethod
     def _pg_source_for_duckdb(pg_result: Optional[Dict], pg_table_name: str,
-                              old_pg_table: Optional[str]) -> Optional[Dict]:
+                              old_pg_table: Optional[str],
+                              etl_date: date) -> Optional[Dict]:
         """both 模式下 DuckDB 可直接拉取的 PG 数据源（无则返回 None，DuckDB 走自身路径）
 
-        - PG 本版本快照 ready（本次新同步或已存在）→ 本版本正式表（按 etl_date 过滤），
-          期望行数 = PG 快照行数；
-        - PG 因"版本无变化且有可复用旧分区"跳过 → 该旧分区（指标集合与本版本一致）。
+        - PG 本版本快照 ready（本次新同步或已存在）→ 本版本当日**物理分区**
+          （直读，不再对母表做 etl_date 过滤）；
+        - PG 因"版本无变化且有可复用旧分区"跳过 → 该旧物理分区
+          （指标集合与本版本一致）。
+        只接受规范物理分区名；非法名称/日期直接放弃复用，走 DuckDB 自身路径。
         """
+        from .store.pg_partition import (
+            PgPartitionError,
+            ensure_partition_for_date,
+            partition_name_for_version_table,
+        )
+
         if not pg_result:
             return None
-        if pg_result.get('status') == 'ready':
-            return {'table': pg_table_name, 'rows': pg_result.get('row_count'), 'kind': 'current_version'}
-        if (pg_result.get('skip_reason') == 'version_unchanged_with_reusable_base'
-                and old_pg_table):
-            return {'table': old_pg_table, 'rows': None, 'kind': 'reusable_base'}
+        try:
+            if pg_result.get('status') == 'ready':
+                partition = partition_name_for_version_table(pg_table_name, etl_date)
+                return {
+                    'table': partition, 'rows': pg_result.get('row_count'),
+                    'kind': 'current_version', 'is_partition': True,
+                }
+            if (pg_result.get('skip_reason') == 'version_unchanged_with_reusable_base'
+                    and old_pg_table):
+                partition = ensure_partition_for_date(old_pg_table, etl_date)
+                return {
+                    'table': partition, 'rows': None,
+                    'kind': 'reusable_base', 'is_partition': True,
+                }
+        except PgPartitionError as e:
+            logger.warning(f"[双写复用] 放弃从PG直读物理分区: {e}")
         return None
 
     def _sync_date_for_store(
@@ -358,6 +380,7 @@ class WideTableSyncService:
                     row_count, column_count = store.write_from_pg_table(
                         pg_source['table'], pg_table_name, etl_date,
                         expected_rows=pg_source['rows'],
+                        direct_partition=bool(pg_source.get('is_partition')),
                     )
                 elif base_ref and store_delta.has_any_change and store.supports_delta_insert_select:
                     logger.info(

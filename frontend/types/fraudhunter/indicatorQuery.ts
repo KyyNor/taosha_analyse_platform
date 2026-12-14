@@ -23,6 +23,7 @@ export interface WideTableFile {
   file_name: string;  // 文件名
   display_label: string;  // 显示标签: 数据日期(版本号[状态])
   storage_backend: string;  // 存储后端: postgresql / duckdb
+  available_backends?: string[];  // 该日期可用的存储后端（后端已按首选去重）
   status: string;
   generation_time: string;
   row_count?: number;

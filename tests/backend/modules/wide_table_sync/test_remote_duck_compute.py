@@ -95,6 +95,14 @@ def _load_remote_session(monkeypatch, mode='remote'):
 
 
 def _load_store(monkeypatch, mode):
+    spec = importlib.util.spec_from_file_location(
+        'services.fraudhunter.wide_table_service.store.pg_partition',
+        _backend_root / 'services/fraudhunter/wide_table_service/store/pg_partition.py',
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(
+        sys.modules, 'services.fraudhunter.wide_table_service.store.pg_partition', module)
+    spec.loader.exec_module(module)
     return _load_module(
         monkeypatch,
         'services/fraudhunter/wide_table_service/store/duckdb_parquet_store.py',

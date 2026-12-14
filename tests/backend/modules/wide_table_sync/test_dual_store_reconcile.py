@@ -13,6 +13,8 @@ import types
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 _backend_root = Path(__file__).parents[4] / "backend"
 sys.path.insert(0, str(_backend_root))
 
@@ -54,6 +56,13 @@ def _load_reconcile_job(monkeypatch, offline_store='both'):
         "services.fraudhunter.wide_table_service.store.query_router")
     qr_module.get_query_session = lambda attach_pg=True: _FakeDuckSession()
 
+    # pg_partition 为无外部依赖的纯模块，直接按文件加载（生产经包相对导入）
+    pg_partition_spec = importlib.util.spec_from_file_location(
+        "services.fraudhunter.wide_table_service.store.pg_partition",
+        _backend_root / "services/fraudhunter/wide_table_service/store/pg_partition.py",
+    )
+    pg_partition_module = importlib.util.module_from_spec(pg_partition_spec)
+
     for name, module in {
         "utils.config": config_module,
         "utils.logger": logger_module,
@@ -68,8 +77,10 @@ def _load_reconcile_job(monkeypatch, offline_store='both'):
         "services.fraudhunter.wide_table_service.store": types.ModuleType(
             "services.fraudhunter.wide_table_service.store"),
         "services.fraudhunter.wide_table_service.store.query_router": qr_module,
+        "services.fraudhunter.wide_table_service.store.pg_partition": pg_partition_module,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
+    pg_partition_spec.loader.exec_module(pg_partition_module)
 
     spec = importlib.util.spec_from_file_location(
         "dual_store_reconcile_job_for_test",
@@ -199,10 +210,12 @@ class _FakeDuckSession:
     def __enter__(self):
         import pandas as pd
         self._pd = pd
+        self.sqls = []
         return self
 
     def execute_df(self, sql: str):
         pd = self._pd
+        self.sqls.append(sql)
         if sql.startswith('DESCRIBE'):
             return pd.DataFrame({'column_name': self.describe_columns})
         # checksum: SELECT count(*), sum(hash(...)) FROM <relation>
@@ -270,6 +283,52 @@ class TestReconcilePairViaSessionFactory:
         pg, duck = self._pair()
         result = job._reconcile_pair(pg, duck)
         assert result['passed'] is False
+
+    def test_reconcile_derives_physical_partition_from_actual_version(self, monkeypatch):
+        """PG 快照引用母表时，对账直读快照实际版本的当日物理分区（不再对母表过滤）"""
+        job, qr = _load_reconcile_job(monkeypatch)
+        created = []
+
+        def fake_factory(attach_pg=True):
+            session = _FakeDuckSession()
+            created.append(session)
+            return session
+
+        qr.get_query_session = fake_factory
+        d = date(2026, 9, 10)
+        pg = types.SimpleNamespace(
+            etl_date=d, wide_table_name='cust_wide_table', version_hash='abcdef12',
+            parquet_file_path='cust_wide_table_abcdef12', storage_backend='postgresql',
+        )
+        duck = types.SimpleNamespace(
+            etl_date=d, parquet_file_path='/data/wt/cust_wide_table_abcdef12',
+            storage_backend='duckdb',
+        )
+
+        result = job._reconcile_pair(pg, duck)
+
+        assert result['passed'] is True
+        pg_sqls = [sql for sql in created[0].sqls if 'pg_rt.public' in sql]
+        assert pg_sqls, created[0].sqls
+        assert 'pg_rt.public.cust_wide_table_abcdef12_20260910' in pg_sqls[0]
+        assert 'WHERE etl_date' not in pg_sqls[0]
+
+    def test_reconcile_rejects_staging_partition_source(self, monkeypatch):
+        """staging 名称不能作为按日对账的源分区"""
+        job, qr = _load_reconcile_job(monkeypatch)
+        qr.get_query_session = lambda attach_pg=True: _FakeDuckSession()
+        d = date(2026, 9, 10)
+        pg = types.SimpleNamespace(
+            etl_date=d, wide_table_name='cust_wide_table', version_hash='abcdef12',
+            parquet_file_path='_staging_cust_wide_table_abcdef12_20260910',
+            storage_backend='postgresql',
+        )
+        duck = types.SimpleNamespace(
+            etl_date=d, parquet_file_path='/data/wt/cust_wide_table_abcdef12',
+            storage_backend='duckdb',
+        )
+        with pytest.raises(Exception, match='staging'):
+            job._reconcile_pair(pg, duck)
 
     def test_reconcile_empty_tables_pass_with_none_hash(self, monkeypatch):
         """空表 sum(hash(...)) 为 NULL → None，双侧 None 判等通过"""

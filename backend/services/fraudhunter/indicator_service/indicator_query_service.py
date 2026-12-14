@@ -18,6 +18,7 @@ from models.fraudhunter.wide_table import (
 )
 from utils.logger import logger
 from utils.analyze_db_utils import AnalyzeDBConnector
+from services.fraudhunter.snapshot_selection import dedupe_snapshots
 
 # 宽表类型配置
 WIDE_TABLE_CONFIG = {
@@ -107,20 +108,31 @@ class IndicatorQueryService:
             except ValueError:
                 raise ValueError(f"日期格式错误: {date_filter}，应为 YYYY-MM-DD")
 
-        # 按时间倒序排列
-        query = query.order_by(desc(FraudHunterWideTableSnapshot.etl_date))
+        # 按时间倒序排列（生成时间/主键兜底，保证同日期多后端时回退稳定）
+        query = query.order_by(
+            desc(FraudHunterWideTableSnapshot.etl_date),
+            desc(FraudHunterWideTableSnapshot.generation_time),
+            desc(FraudHunterWideTableSnapshot.id),
+        )
 
-        # 分页
-        total = query.count()
-        snapshots = query.offset((page - 1) * page_size).limit(page_size).all()
+        # Issue #22：先按 (宽表, 版本, 日期) 去重，再分页与 total。
+        # 同一业务键优先 read_backend，缺失时稳定回退；实时快照(version_hash=None)同样去重。
+        from services.fraudhunter.wide_table_service.store.query_router import (
+            preferred_snapshot_backend,
+        )
+
+        deduped = dedupe_snapshots(query.all(), preferred_snapshot_backend())
+        total = len(deduped)
+        page_items = deduped[(page - 1) * page_size:(page - 1) * page_size + page_size]
+        snapshots = [snapshot for snapshot, _backends in page_items]
 
         # 获取版本信息（离线宽表需要）
         version_info_map = self._get_version_info_map(snapshots) if not is_realtime else {}
 
         # 转换为响应格式
         files = [
-            self._snapshot_to_file_dict(s, version_info_map, is_realtime)
-            for s in snapshots
+            self._snapshot_to_file_dict(s, version_info_map, is_realtime, backends)
+            for s, backends in page_items
         ]
 
         return {
@@ -146,9 +158,10 @@ class IndicatorQueryService:
         self,
         snapshot: FraudHunterWideTableSnapshot,
         version_info_map: Dict[str, FraudHunterWideTableVersion],
-        is_realtime: bool
+        is_realtime: bool,
+        available_backends: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """将快照转换为文件字典"""
+        """将快照转换为文件字典（display_label 不追加存储信息，owner 决策）"""
         version_status = None
         if snapshot.version_hash and snapshot.version_hash in version_info_map:
             version_status = version_info_map[snapshot.version_hash].status
@@ -170,6 +183,7 @@ class IndicatorQueryService:
             "file_path": snapshot.parquet_file_path,
             "file_name": snapshot.parquet_file_path or '',
             "storage_backend": getattr(snapshot, 'storage_backend', 'postgresql'),
+            "available_backends": list(available_backends or []),
             "display_label": display_label,
             "status": snapshot.status,
             "generation_time": snapshot.generation_time,
