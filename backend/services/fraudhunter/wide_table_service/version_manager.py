@@ -20,12 +20,6 @@ from models.fraudhunter.wide_table import (
 )
 from utils.logger import logger
 
-try:  # 延迟到方法内更稳；此处仅用于默认读后端推导，失败时退回 postgresql
-    from .store.query_router import preferred_snapshot_backend
-except Exception:  # pragma: no cover - 包初始化异常时保守回退
-    def preferred_snapshot_backend() -> str:
-        return 'postgresql'
-
 # object_type到wide_table_name的映射
 OBJECT_TYPE_TO_TABLE_NAME = {
     'dep_acct_no': 'dep_acct_wide_table',
@@ -42,24 +36,34 @@ def count_ready_dates(
     db: Session,
     version_hash: str,
     storage_backend: Optional[str] = None,
+    wide_table_name: Optional[str] = None,
 ) -> int:
     """统计版本在指定（默认首选读）后端下 ready 的不同 ETL 日期数。
 
     Issue #22 / owner 决策：晋升阈值与版本详情只统计首选 read_backend 的
     distinct etl_date；备用后端单独就绪的日期不计入。
+    同时按 ``wide_table_name`` 隔离：快照表历史上出现过跨表复用同一 version_hash
+    的脏数据，不能把其他宽表的日期算进来。
     """
     if not version_hash:
         return 0
-    backend = storage_backend or preferred_snapshot_backend()
+    if not storage_backend:
+        # 明确导入失败即报错；不做静默回退 postgresql
+        from .store.query_router import preferred_snapshot_backend
+
+        backend = preferred_snapshot_backend()
+    else:
+        backend = storage_backend
+    filters = [
+        FraudHunterWideTableSnapshot.version_hash == version_hash,
+        FraudHunterWideTableSnapshot.status == 'ready',
+        FraudHunterWideTableSnapshot.storage_backend == backend,
+    ]
+    if wide_table_name:
+        filters.append(FraudHunterWideTableSnapshot.wide_table_name == wide_table_name)
     return db.query(
         func.count(func.distinct(FraudHunterWideTableSnapshot.etl_date))
-    ).filter(
-        and_(
-            FraudHunterWideTableSnapshot.version_hash == version_hash,
-            FraudHunterWideTableSnapshot.status == 'ready',
-            FraudHunterWideTableSnapshot.storage_backend == backend,
-        )
-    ).scalar() or 0
+    ).filter(and_(*filters)).scalar() or 0
 
 
 class WideTableVersionManager:
@@ -476,10 +480,25 @@ class WideTableVersionManager:
             logger.debug(f"{wide_table_name} 没有target版本，无需切换")
             return None
 
-        target_count = self._count_snapshots(target_version.version_hash)
-        current_count = self._count_snapshots(current_version.version_hash) if current_version else 0
+        target_count = self._count_snapshots(
+            target_version.version_hash, wide_table_name=target_version.wide_table_name,
+        )
+        current_count = 0
+        if current_version:
+            current_count = self._count_snapshots(
+                current_version.version_hash,
+                wide_table_name=current_version.wide_table_name,
+            )
 
-        # 计算切换阈值
+        # 目标零天绝不晋升：否则 current 也是 0 天时 threshold=0，会清掉旧 current 表
+        if target_count <= 0:
+            logger.info(
+                f"{wide_table_name} 未满足切换条件: target就绪日期=0，"
+                f"禁止零天晋升（current就绪日期={current_count}）"
+            )
+            return None
+
+        # 计算切换阈值（保留既有非零规则）
         threshold = current_count * promote_threshold if current_version else 1
 
         if target_count < threshold and target_count < 30:
@@ -502,22 +521,28 @@ class WideTableVersionManager:
         self,
         version_hash: str,
         storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
     ) -> int:
         """统计指定版本在**首选读后端**下 ready 的不同 ETL 日期数。
 
         Issue #22：双写/互转会让同一版本同一天存在 PG + DuckDB 两条快照，
         版本晋升与详情必须按“天”而不是“行”统计，否则会被双写放大；
-        备用库单独就绪的日期不计入（owner 决策）。
+        备用库单独就绪的日期不计入（owner 决策）；按宽表隔离防跨表同 hash 串数。
         """
-        return count_ready_dates(self.db, version_hash, storage_backend)
+        return count_ready_dates(
+            self.db, version_hash, storage_backend, wide_table_name,
+        )
 
     def _count_snapshots(
         self,
         version_hash: str,
         storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
     ) -> int:
         """兼容旧调用名：返回首选读后端的 ready 不同日期数。"""
-        return self.get_ready_date_count(version_hash, storage_backend)
+        return self.get_ready_date_count(
+            version_hash, storage_backend, wide_table_name,
+        )
 
     def cleanup_history_version(
         self,
@@ -580,6 +605,7 @@ class WideTableVersionManager:
         version_hash: str,
         status: str = 'ready',
         storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
     ) -> int:
         """获取指定版本在首选读后端下 ready 的不同日期数。
 
@@ -593,4 +619,6 @@ class WideTableVersionManager:
                     FraudHunterWideTableSnapshot.status == status,
                 )
             ).scalar() or 0
-        return self.get_ready_date_count(version_hash, storage_backend)
+        return self.get_ready_date_count(
+            version_hash, storage_backend, wide_table_name,
+        )

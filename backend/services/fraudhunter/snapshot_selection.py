@@ -58,7 +58,7 @@ def dedupe_snapshots(
 
     Returns:
         ``[(snapshot, available_backends)]``，顺序与输入的去重后顺序一致；
-        ``available_backends`` 为该业务键下出现过的全部后端（排序后）。
+        ``available_backends`` 为该业务键下 **ready** 的后端（排序后）。
     """
     ordered = sorted(
         (s for s in snapshots if s is not None),
@@ -83,7 +83,11 @@ def dedupe_snapshots(
             if preferred_backend and snapshot_backend(s) == preferred_backend
         ]
         selected = _pick(candidates, preferred_pool)
-        available = sorted({snapshot_backend(s) for s in candidates})
+        # 可用存储只列 ready 的副本；失败/生成中的副本不对外宣称可用
+        available = sorted({
+            snapshot_backend(s) for s in candidates
+            if getattr(s, 'status', None) == 'ready'
+        })
         result.append((selected, available))
     return result
 

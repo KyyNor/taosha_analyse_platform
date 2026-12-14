@@ -23,6 +23,7 @@ from utils.logger import logger
 from .store.duckdb_parquet_store import DuckdbParquetStore
 from .store.pg_partition import (
     PgPartitionError,
+    ensure_version_dir_for_wide_table,
     parse_etl_date,
     resolve_physical_partition,
     validate_identifier,
@@ -212,6 +213,8 @@ class WideTableTransferService:
                 actual_version_hash = validate_version_hash(source_snapshot.version_hash)
                 pg_table = version_table_name(wide_table_name, actual_version_hash)
                 version_dir = Path(source_snapshot.parquet_file_path)
+                # 路径归属：允许零拷贝复用同宽表旧版本目录，拒绝跨表目录
+                ensure_version_dir_for_wide_table(version_dir.name, wide_table_name)
             except (PgPartitionError, TypeError) as e:
                 return {
                     "etl_date": str(etl_date),

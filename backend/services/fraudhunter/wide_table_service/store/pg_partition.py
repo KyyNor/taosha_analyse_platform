@@ -25,6 +25,8 @@ _IDENTIFIER_RE = re.compile(r'^[a-z][a-z0-9_]{0,127}$')
 _VERSION_HASH_RE = re.compile(r'^[0-9a-f]{8,64}$')
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _PARTITION_SUFFIX_RE = re.compile(r'^(?P<base>[a-z][a-z0-9_]*?)_(?P<date>\d{8})$')
+# 版本母表 / Parquet 版本目录：{wide_table}_{version_hash[:8]}
+_VERSION_TABLE_RE = re.compile(r'^(?P<wide>[a-z][a-z0-9_]*)_(?P<vh>[0-9a-f]{8,64})$')
 
 # staging / 增量辅助表 / 实时表：绝不能当成正式离线分区
 _PROTECTED_MARKERS = ('_staging_', '_delta_', '_incr_', '_realtime')
@@ -91,29 +93,73 @@ def partition_name(wide_table_name: str, version_hash: str, etl_date) -> str:
 
 def partition_name_for_version_table(version_table: str, etl_date) -> str:
     """由已校验的版本母表名派生当日物理分区名（both 直读路径使用）"""
-    validate_identifier(version_table, 'version_table_name')
+    split_version_table_name(version_table)
     return f"{version_table}_{partition_suffix(etl_date)}"
 
 
-def is_partition_for_date(value: Optional[str], etl_date) -> bool:
-    """判断 value 是否是 etl_date 当日的规范物理分区名（不抛异常）。"""
-    if not isinstance(value, str):
-        return False
-    try:
-        validate_identifier(value, 'partition_name')
-    except PgPartitionError:
-        return False
-    match = _PARTITION_SUFFIX_RE.match(value)
-    return bool(match and match.group('date') == partition_suffix(etl_date))
+def split_version_table_name(value: Optional[str]) -> tuple:
+    """拆分 ``{wide_table}_{version_hash[:8]}``，返回 (wide_table, version_hash)。
+
+    版本哈希允许纯数字（例如 ``12345678``）；先按最后一个下划线切出版本段，
+    再校验前缀是合法宽表名，避免把父表误判成日期分区。
+    """
+    validate_identifier(value, 'version_table_name')
+    match = _VERSION_TABLE_RE.match(value or '')
+    if not match:
+        raise PgPartitionError(f"不是规范的版本母表/版本目录名: {value!r}")
+    return match.group('wide'), match.group('vh')
 
 
-def ensure_partition_for_date(value: Optional[str], etl_date) -> str:
-    """校验 value 必须是 etl_date 当日的规范物理分区名，否则抛 PgPartitionError。"""
+def partition_owner(value: Optional[str], etl_date) -> tuple:
+    """拆分当日物理分区，返回 (wide_table, version_hash)。"""
     validate_identifier(value, 'partition_name')
     match = _PARTITION_SUFFIX_RE.match(value or '')
     if not match or match.group('date') != partition_suffix(etl_date):
         raise PgPartitionError(
             f"不是 {parse_etl_date(etl_date)} 的规范物理分区名: {value!r}"
+        )
+    return split_version_table_name(match.group('base'))
+
+
+def is_partition_for_date(value: Optional[str], etl_date) -> bool:
+    """判断 value 是否是 etl_date 当日、由版本母表派生的规范物理分区（不抛异常）。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        partition_owner(value, etl_date)
+    except PgPartitionError:
+        return False
+    return True
+
+
+def ensure_partition_for_date(value: Optional[str], etl_date) -> str:
+    """校验 value 是 etl_date 当日、由规范版本母表派生的物理分区。"""
+    partition_owner(value, etl_date)
+    return value
+
+
+def ensure_partition_for_wide_table(
+    value: Optional[str],
+    wide_table_name: str,
+    etl_date,
+) -> str:
+    """校验 value 是同一宽表下某版本的当日物理分区（允许合法旧版本复用）。"""
+    owner_wide, _owner_vh = partition_owner(value, etl_date)
+    expected_wide = validate_identifier(wide_table_name, 'wide_table_name')
+    if owner_wide != expected_wide:
+        raise PgPartitionError(
+            f"物理分区跨表: {value!r} 属于 {owner_wide}，期望 {expected_wide}"
+        )
+    return value
+
+
+def ensure_version_dir_for_wide_table(value: Optional[str], wide_table_name: str) -> str:
+    """校验 Parquet 版本目录名属于同一宽表（允许旧版本目录的零拷贝复用）。"""
+    owner_wide, _owner_vh = split_version_table_name(value)
+    expected_wide = validate_identifier(wide_table_name, 'wide_table_name')
+    if owner_wide != expected_wide:
+        raise PgPartitionError(
+            f"Parquet 版本目录跨表: {value!r} 属于 {owner_wide}，期望 {expected_wide}"
         )
     return value
 
@@ -155,25 +201,33 @@ def pg_source_relation(
 
 
 def resolve_physical_partition(snapshot, etl_date) -> str:
-    """从快照定位实际来源版本的当日物理分区。
+    """从快照的**可信宽表/版本/日期**推导并校验当日物理分区。
 
-    优先使用快照记录里已经是当日物理分区的 ``parquet_file_path``（例如 PG 跳过生成、
-    复用旧分区时）；否则按快照实际 ``version_hash`` 重新派生，避免调用方传入的
-    版本参数与实际来源不一致。staging/delta/实时表一律拒绝。
+    ``parquet_file_path`` 只允许是该快照实际版本的母表或其当日物理分区：
+    - 母表 ``{wide}_{vh8}`` → 派生 ``{wide}_{vh8}_{YYYYMMDD}``（父表/子表显式区分，
+      版本哈希为纯数字时也不会误判）；
+    - 当日物理分区 → 必须与快照实际版本完全一致；
+    - 空/其它值 → 拒绝，避免跨表或跨版本误读其他数据。
+
+    合法的旧版本复用不经过本函数：both 跳过生成时由
+    ``ensure_partition_for_wide_table`` 校验同宽表旧分区。
     """
     etl = parse_etl_date(etl_date)
+    wide_table_name = validate_identifier(
+        getattr(snapshot, 'wide_table_name', None), 'wide_table_name',
+    )
+    version_hash = validate_version_hash(getattr(snapshot, 'version_hash', None))
+    expected_parent = version_table_name(wide_table_name, version_hash)
+    expected_partition = f"{expected_parent}_{partition_suffix(etl)}"
+
     path = getattr(snapshot, 'parquet_file_path', None)
-    if path and is_partition_for_date(path, etl):
-        return ensure_partition_for_date(path, etl)
-    if path and (_is_protected(path) or re.search(r'_\d{8}$', path)):
-        # 看起来像分区但日期不符/属于 staging/delta：拒绝，避免静默改读其它表
-        raise PgPartitionError(f"快照存储位置不是 {etl} 的规范物理分区: {path!r}")
-
-    version_hash = getattr(snapshot, 'version_hash', None)
-    wide_table_name = getattr(snapshot, 'wide_table_name', None)
-    if version_hash and wide_table_name:
-        return partition_name(wide_table_name, version_hash, etl)
-
+    if not path:
+        return expected_partition
+    if path == expected_partition:
+        return path
+    if path == expected_parent:
+        return expected_partition
     raise PgPartitionError(
-        f"无法定位物理分区: wide_table={wide_table_name!r}, "
-        f"version_hash={version_hash!r}, etl_date={etl}")
+        f"快照存储位置不属于 {wide_table_name}/{version_hash[:8]}: "
+        f"{path!r}（期望父表 {expected_parent} 或分区 {expected_partition}）"
+    )

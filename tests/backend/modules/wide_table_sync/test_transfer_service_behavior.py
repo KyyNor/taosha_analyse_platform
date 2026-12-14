@@ -70,6 +70,17 @@ results['pg2duck'] = svc.transfer('dep_acct_wide_table', 'bbbb2222', ['2026-10-0
                                   'pg2duckdb', overwrite=True)
 results['pg2duck_calls'] = calls
 
+# 1b) 源快照路径跨版本：必须拒绝，不得误读其他版本分区
+svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
+    version_hash='aaaa1111', wide_table_name=wt,
+    parquet_file_path=f'{{wt}}_bbbb2222_20261009'))
+calls = []
+svc._duck_store.pull_pg_partition_to_parquet.side_effect = (
+    lambda *a, **k: calls.append('pull'))
+results['pg2duck_cross_version'] = svc.transfer(
+    'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'pg2duckdb', overwrite=True)
+results['pg2duck_cross_version_calls'] = calls
+
 # 2) 缺失物理分区：跳过且不执行 COPY
 calls = []
 svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
@@ -110,6 +121,20 @@ results['duck2pg'] = svc.transfer('dep_acct_wide_table', 'bbbb2222', ['2026-10-0
                                   'duckdb2pg', overwrite=True)
 results['duck2pg_calls'] = calls
 
+# 4b) duckdb2pg 源目录跨表：跳过，不得把其他宽表数据写进目标版本
+cross_dir = tmp / 'cust_wide_table_aaaa1111'
+(cross_dir / 'etl_date=2026-10-09').mkdir(parents=True)
+svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
+    version_hash='aaaa1111', wide_table_name=wt,
+    parquet_file_path=str(cross_dir)))
+svc._get_version_metadata = lambda db, vh: {{}}
+calls = []
+svc._duck_store.push_parquet_to_pg.side_effect = (
+    lambda *a, **k: calls.append('push'))
+results['duck2pg_cross_table'] = svc.transfer(
+    'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'duckdb2pg', overwrite=True)
+results['duck2pg_cross_table_calls'] = calls
+
 print('RESULT_JSON=' + json.dumps(results, default=str, ensure_ascii=False))
 """
 
@@ -146,6 +171,13 @@ def test_pg2duckdb_uses_actual_source_version_and_direct_partition(result):
     ]]
 
 
+def test_pg2duckdb_rejects_cross_version_source_path(result):
+    body = result["pg2duck_cross_version"][0]
+    assert body["status"] == "skipped"
+    assert "不属于" in body["detail"]
+    assert result["pg2duck_cross_version_calls"] == []
+
+
 def test_missing_partition_skips_without_copy(result):
     body = result["missing"][0]
     assert body["status"] == "skipped"
@@ -166,3 +198,10 @@ def test_duckdb2pg_uses_snapshot_path_and_canonical_version(result):
     version_dir, table = result["duck2pg_calls"][0]
     assert version_dir.endswith("dep_acct_wide_table_aaaa1111")
     assert table == "dep_acct_wide_table_aaaa1111"
+
+
+def test_duckdb2pg_rejects_cross_table_source_dir(result):
+    body = result["duck2pg_cross_table"][0]
+    assert body["status"] == "skipped"
+    assert "跨表" in body["detail"]
+    assert result["duck2pg_cross_table_calls"] == []

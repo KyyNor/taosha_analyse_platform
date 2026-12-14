@@ -1,11 +1,13 @@
 """Issue #22 端到端（真实 ORM + SQLite + FastAPI TestClient）
 
-覆盖 owner 确认的口径：
+覆盖 owner 确认的口径与复核阻断：
 - 晋升/版本详情只统计首选 read_backend 的 ready 不同日期；
-- 仅备用库就绪不计入；双写 15 天不按行数翻倍；首选切换后按新读后端统计；零天边界；
+- 仅备用库就绪不计入；双写 15 天不按行数翻倍；首选切换后按新读后端统计；
+- **目标零天绝不晋升、不清旧表**；计数按宽表 + 版本隔离（跨表同 hash 不串数）；
 - 指标日期列表与快照列表按 (宽表, 版本, 日期) 去重后再分页/计 total，
-  接口返回 available_backends，display_label 不追加存储信息；
-- both 直读 PG 物理分区：PG 跳过生成时复用旧分区，ready 时用本版本当日分区；
+  available_backends 只列 ready 副本，display_label 不追加存储信息；
+- both 直读 PG 物理分区：ready 用本版本分区，跳过生成时允许同宽表旧版本分区，
+  跨表旧分区拒绝；
 - PG 跳过（无 ready 快照）不产生幽灵计数。
 
 在独立子进程运行，避免污染 pytest 进程的 sys.modules / settings。
@@ -14,7 +16,6 @@
 import json
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,8 @@ settings.fraudhunter_wide_table_read_backend = 'postgresql'
 
 WT = 'dep_acct_wide_table'
 DATE0 = date(2026, 1, 1)
+ETL = date(2026, 10, 9)
+results = {{}}
 
 
 def fresh_db():
@@ -80,75 +83,155 @@ def add_snap(db, vh, d, backend='postgresql', status='ready', wt=WT, gen=None, r
     db.flush()
 
 
-def seed_dates(db, vh, count, backends=('postgresql',), start=DATE0):
+def seed_dates(db, vh, count, backends=('postgresql',), start=DATE0, wt=WT):
     for i in range(count):
         for backend in backends:
-            add_snap(db, vh, start + timedelta(days=i), backend)
+            add_snap(db, vh, start + timedelta(days=i), backend, wt=wt)
 
 
-results = {{}}
+def version_status(db, vh):
+    return db.query(FraudHunterWideTableVersion).filter_by(version_hash=vh).first().status
+
+
+def run_promote(db, recorder=None):
+    if recorder is not None:
+        import utils.analyze_db_utils as adu
+        original = adu.AnalyzeDBPartitionManager
+
+        class _Manager:
+            @staticmethod
+            def drop_table(name, *a, **k):
+                recorder.append(('drop_table', name))
+
+            def __getattr__(self, item):
+                return getattr(original, item)
+
+        adu.AnalyzeDBPartitionManager = _Manager
+    try:
+        return WideTableVersionManager(db).check_and_promote_target(WT)
+    finally:
+        if recorder is not None:
+            import utils.analyze_db_utils as adu
+            adu.AnalyzeDBPartitionManager = original
+
 
 # ---------------------------------------------------------------------------
-# 1) 计数与晋升：首选 PG 100 天 / target 双写 15 天 / 仅 duckdb 30 天
+# 1) 晋升计数：每个场景独立 DB，避免多 target 时 .first() 假覆盖
 # ---------------------------------------------------------------------------
 db = fresh_db()
 add_version(db, '11111111', 'current')
 add_version(db, '22222222', 'target')
-add_version(db, '33333333', 'target')
 seed_dates(db, '11111111', 100, ('postgresql', 'duckdb'))
 seed_dates(db, '22222222', 15, ('postgresql', 'duckdb'))
-seed_dates(db, '33333333', 30, ('duckdb',))
+results['both15'] = {{
+    'counts': [
+        count_ready_dates(db, '11111111', wide_table_name=WT),
+        count_ready_dates(db, '22222222', wide_table_name=WT),
+    ],
+    'promoted': run_promote(db) is not None,
+    'target_status': version_status(db, '22222222'),
+}}
 
-manager = WideTableVersionManager(db)
-results['pg_counts'] = [
-    count_ready_dates(db, '11111111'),
-    count_ready_dates(db, '22222222'),
-    count_ready_dates(db, '33333333'),
-]
-results['pg_promote_is_none'] = manager.check_and_promote_target(WT) is None
-results['pg_target_status'] = db.query(FraudHunterWideTableVersion).filter_by(
-    version_hash='22222222').first().status
+db = fresh_db()
+add_version(db, '11111111', 'current')
+add_version(db, '22222222', 'target')
+seed_dates(db, '11111111', 100, ('postgresql', 'duckdb'))
+seed_dates(db, '22222222', 30, ('duckdb',))
+results['standby_only'] = {{
+    'counts': [
+        count_ready_dates(db, '11111111', wide_table_name=WT),
+        count_ready_dates(db, '22222222', wide_table_name=WT),
+    ],
+    'promoted': run_promote(db) is not None,
+    'target_status': version_status(db, '22222222'),
+}}
 
-# 切首选读后端为 duckdb：standby 30 天变为可用，但 15 < current*0.5 且 <30，仍不晋升
+db = fresh_db()
+add_version(db, '11111111', 'current')
+add_version(db, '22222222', 'target')
+seed_dates(db, '11111111', 100, ('postgresql', 'duckdb'))
+seed_dates(db, '22222222', 10, ('postgresql',))
+seed_dates(db, '22222222', 20, ('duckdb',))
+settings.fraudhunter_wide_table_read_backend = 'postgresql'
+results['read_switch'] = {{
+    'pg_counts': [
+        count_ready_dates(db, '11111111', wide_table_name=WT),
+        count_ready_dates(db, '22222222', wide_table_name=WT),
+    ],
+    'pg_promoted': run_promote(db) is not None,
+}}
 settings.fraudhunter_wide_table_read_backend = 'duckdb'
-results['duck_counts'] = [
-    count_ready_dates(db, '11111111'),
-    count_ready_dates(db, '22222222'),
-    count_ready_dates(db, '33333333'),
+results['read_switch']['duck_counts'] = [
+    count_ready_dates(db, '11111111', wide_table_name=WT),
+    count_ready_dates(db, '22222222', wide_table_name=WT),
 ]
-results['duck_promote_is_none'] = manager.check_and_promote_target(WT) is None
+results['read_switch']['duck_promoted'] = run_promote(db) is not None
+results['read_switch']['target_status'] = version_status(db, '22222222')
+settings.fraudhunter_wide_table_read_backend = 'postgresql'
 
-# 零天边界
-add_version(db, '44444444', 'target')
-results['zero_count'] = count_ready_dates(db, '44444444')
-results['zero_promote_is_none'] = manager.check_and_promote_target(WT) is None
+# 0/0：current 与 target 在首选 PG 下都没有 ready 日期（仅有备用 duckdb 行）
+db = fresh_db()
+add_version(db, '11111111', 'current')
+add_version(db, '22222222', 'target')
+seed_dates(db, '11111111', 30, ('duckdb',))
+seed_dates(db, '22222222', 15, ('duckdb',))
+drop_calls = []
+results['zero_zero'] = {{
+    'counts': [
+        count_ready_dates(db, '11111111', wide_table_name=WT),
+        count_ready_dates(db, '22222222', wide_table_name=WT),
+    ],
+    'promoted': run_promote(db, drop_calls) is not None,
+    'target_status': version_status(db, '22222222'),
+    'current_status': version_status(db, '11111111'),
+    'drop_calls': drop_calls,
+}}
+
+# 跨表同 hash：只统计本宽表日期
+db = fresh_db()
+add_version(db, 'abcdef12', 'current', wt=WT)
+seed_dates(db, 'abcdef12', 3, ('postgresql',), wt=WT)
+seed_dates(db, 'abcdef12', 5, ('postgresql',), start=DATE0 + timedelta(days=10),
+           wt='cust_wide_table')
+results['cross_table'] = {{
+    'dep_count': count_ready_dates(db, 'abcdef12', wide_table_name=WT),
+    'unfiltered_count': count_ready_dates(db, 'abcdef12'),
+}}
+
+# PG 跳过生成：只有 duckdb ready，不产生首选 PG 幽灵计数
+db = fresh_db()
+add_version(db, '99999999', 'target')
+seed_dates(db, '99999999', 5, ('duckdb',))
+results['skip_duck_only_count'] = count_ready_dates(
+    db, '99999999', wide_table_name=WT)
 
 # ---------------------------------------------------------------------------
-# 2) both 直读物理分区：ready / PG 跳过复用旧分区 / 失败
+# 2) both 直读物理分区：ready / 同宽表旧版本复用 / 跨表拒绝
 # ---------------------------------------------------------------------------
-ETL = date(2026, 10, 9)
-ready = WideTableSyncService._pg_source_for_duckdb(
-    {{'status': 'ready', 'row_count': 10}}, 'dep_acct_wide_table_5e6f7a8b', None, ETL)
-skip = WideTableSyncService._pg_source_for_duckdb(
-    {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
-    'dep_acct_wide_table_5e6f7a8b', 'dep_acct_wide_table_1a2b3c4d_20261009', ETL)
-failed = WideTableSyncService._pg_source_for_duckdb(
-    {{'status': 'failed'}}, 'dep_acct_wide_table_5e6f7a8b', None, ETL)
-bad_reuse = WideTableSyncService._pg_source_for_duckdb(
-    {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
-    'dep_acct_wide_table_5e6f7a8b', '_staging_bad_20261009', ETL)
 results['pg_source'] = {{
-    'ready': ready,
-    'skip': skip,
-    'failed': failed,
-    'bad_reuse': bad_reuse,
+    'ready': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'ready', 'row_count': 10}}, 'dep_acct_wide_table',
+        'dep_acct_wide_table_5e6f7a8b', None, ETL),
+    'skip_same_wide': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
+        'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
+        'dep_acct_wide_table_1a2b3c4d_20261009', ETL),
+    'skip_cross_table': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
+        'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
+        'cust_wide_table_1a2b3c4d_20261009', ETL),
+    'skip_staging': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
+        'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
+        '_staging_bad_20261009', ETL),
+    'failed': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'failed'}}, 'dep_acct_wide_table',
+        'dep_acct_wide_table_5e6f7a8b', None, ETL),
 }}
 
 # ---------------------------------------------------------------------------
 # 3) 指标日期列表 + 快照列表 + 版本详情（真实路由 + TestClient）
 # ---------------------------------------------------------------------------
-settings.fraudhunter_wide_table_read_backend = 'postgresql'
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from api.fraudhunter.indicator_query_routes import router as iq_router
@@ -163,18 +246,25 @@ for i in range(4):
     add_snap(db, '11111111', d, 'duckdb', gen=datetime(2026, 10, 10, 6, 30))
 add_snap(db, '22222222', date(2026, 10, 2), 'postgresql')
 add_snap(db, '22222222', date(2026, 10, 2), 'duckdb')
-# 首选 PG 缺失：只能回退 duckdb
-add_snap(db, '11111111', date(2026, 10, 10), 'duckdb')
-# 实时快照只有 PG
+add_snap(db, '11111111', date(2026, 10, 10), 'duckdb')  # 首选 PG 缺失 → 回退
 add_snap(db, None, date(2026, 10, 3), 'postgresql', wt='dep_acct_wide_table_realtime')
+# 混合状态：同日 PG ready + duckdb failed；available_backends 只能列 PG
+add_snap(db, '11111111', date(2026, 10, 11), 'postgresql')
+add_snap(db, '11111111', date(2026, 10, 11), 'duckdb', status='failed')
+# 跨表同 hash：不得进入当前宽表详情计数
+for i in range(3):
+    add_snap(db, '11111111', date(2026, 10, 20) + timedelta(days=i),
+             'postgresql', wt='cust_wide_table')
 db.commit()
 
 app = FastAPI()
 app.include_router(iq_router)
 app.include_router(wt_router)
 
+
 def _override():
     yield db
+
 
 app.dependency_overrides[get_db] = _override
 client = TestClient(app)
@@ -191,10 +281,25 @@ iq2 = client.get('/indicator-query/wide-tables', params={{
 results['iq_page2'] = iq2.json()
 
 snaps = client.get('/wide-table/snapshots', params={{
-    'wide_table_name': WT, 'status': 'ready', 'skip': 0, 'limit': 3,
+    'wide_table_name': WT, 'skip': 0, 'limit': 3,
 }})
 results['snap_status'] = snaps.status_code
 results['snap_body'] = snaps.json()
+
+snaps_skip_total = client.get('/wide-table/snapshots', params={{
+    'wide_table_name': WT, 'skip': 7, 'limit': 3,
+}})
+results['snap_skip_total'] = snaps_skip_total.json()
+
+snaps_skip_beyond = client.get('/wide-table/snapshots', params={{
+    'wide_table_name': WT, 'skip': 20, 'limit': 3,
+}})
+results['snap_skip_beyond'] = snaps_skip_beyond.json()
+
+snaps_negative = client.get('/wide-table/snapshots', params={{
+    'wide_table_name': WT, 'skip': -1, 'limit': 3,
+}})
+results['snap_negative_status'] = snaps_negative.status_code
 
 detail = client.get('/wide-table/versions/11111111')
 results['detail_status'] = detail.status_code
@@ -204,12 +309,6 @@ rt = client.get('/indicator-query/wide-tables', params={{
     'wide_table_type': 'dep_acct_realtime',
 }})
 results['rt_body'] = rt.json()
-
-# PG 跳过生成：同一日期只有 duckdb ready，首选 PG 计数不应包含它
-results['skip_only_duck_count'] = count_ready_dates(db, '99999999')
-add_snap(db, '99999999', ETL, 'duckdb')
-db.commit()
-results['skip_duck_only_count'] = count_ready_dates(db, '99999999')
 
 print('RESULT_JSON=' + json.dumps(results, default=str, ensure_ascii=False))
 """
@@ -226,9 +325,7 @@ def _run():
         pytest.fail(proc.stdout[-3000:] + proc.stderr[-5000:])
     marker = "RESULT_JSON="
     line = next(
-        (ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith(marker)),
-        None,
-    )
+        (ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith(marker)), None)
     assert line, proc.stdout[-3000:]
     return json.loads(line[len(marker):])
 
@@ -238,21 +335,40 @@ def result():
     return _run()
 
 
-def test_promotion_counts_only_preferred_backend(result):
-    # current 100 天、target 15 天（双写）、standby 30 天（仅 duckdb）
-    assert result["pg_counts"] == [100, 15, 0]
-    assert result["pg_promote_is_none"] is True
-    assert result["pg_target_status"] == "target"
-
-    # 首选切到 duckdb：standby 30 天可见，但阈值仍未满足
-    assert result["duck_counts"] == [100, 15, 30]
-    assert result["duck_promote_is_none"] is True
-
-    assert result["zero_count"] == 0
-    assert result["zero_promote_is_none"] is True
+def test_both_15_days_does_not_double_promotion(result):
+    assert result["both15"]["counts"] == [100, 15]
+    assert result["both15"]["promoted"] is False
+    assert result["both15"]["target_status"] == "target"
 
 
-def test_both_reads_pg_physical_partition(result):
+def test_standby_only_does_not_count(result):
+    assert result["standby_only"]["counts"] == [100, 0]
+    assert result["standby_only"]["promoted"] is False
+    assert result["standby_only"]["target_status"] == "target"
+
+
+def test_read_backend_switch_recomputes_counts(result):
+    assert result["read_switch"]["pg_counts"] == [100, 10]
+    assert result["read_switch"]["duck_counts"] == [100, 20]
+    assert result["read_switch"]["pg_promoted"] is False
+    assert result["read_switch"]["duck_promoted"] is False
+    assert result["read_switch"]["target_status"] == "target"
+
+
+def test_zero_zero_never_promotes_or_cleans_old_table(result):
+    zero = result["zero_zero"]
+    assert zero["counts"] == [0, 0]
+    assert zero["promoted"] is False
+    assert zero["target_status"] == "target"
+    assert zero["current_status"] == "current"
+    assert zero["drop_calls"] == []
+
+
+def test_counts_are_isolated_by_wide_table(result):
+    assert result["cross_table"] == {"dep_count": 3, "unfiltered_count": 8}
+
+
+def test_both_reads_pg_physical_partition_and_rejects_cross_table(result):
     source = result["pg_source"]
     assert source["ready"] == {
         "table": "dep_acct_wide_table_5e6f7a8b_20261009",
@@ -260,52 +376,56 @@ def test_both_reads_pg_physical_partition(result):
         "kind": "current_version",
         "is_partition": True,
     }
-    assert source["skip"] == {
-        "table": "dep_acct_wide_table_1a2b3c4d_20261009",
-        "rows": None,
-        "kind": "reusable_base",
-        "is_partition": True,
-    }
+    assert source["skip_same_wide"]["table"] == (
+        "dep_acct_wide_table_1a2b3c4d_20261009")
+    assert source["skip_same_wide"]["is_partition"] is True
+    assert source["skip_cross_table"] is None
+    assert source["skip_staging"] is None
     assert source["failed"] is None
-    assert source["bad_reuse"] is None  # staging 名称不允许作为直读源
 
 
 def test_indicator_query_dedupes_before_pagination(result):
     assert result["iq_status"] == 200
     body = result["iq_body"]
-    # 6 个业务键：V1 4 天 + V1 仅 duckdb 1 天 + V2 1 天
-    assert body["total"] == 6
+    # 7 个业务键：V1 4 天 + 10-10(仅 duckdb) + 10-11(PG) + V2 1 天
+    assert body["total"] == 7
     assert len(body["items"]) == 2
-    assert body["total_pages"] == 3
+    assert body["total_pages"] == 4
     dates = [item["etl_date"] for item in body["items"]]
-    assert dates == ["2026-10-10", "2026-10-04"]
-    fallback, both = body["items"]
+    assert dates == ["2026-10-11", "2026-10-10"]
+    pg_ready, fallback = body["items"]
+    assert pg_ready["storage_backend"] == "postgresql"
+    assert pg_ready["available_backends"] == ["postgresql"]
     assert fallback["storage_backend"] == "duckdb"
     assert fallback["available_backends"] == ["duckdb"]
-    assert both["storage_backend"] == "postgresql"
-    assert both["available_backends"] == ["duckdb", "postgresql"]
-    # 标签不含存储信息
-    assert both["display_label"] == "2026-10-04(111111[current])"
+    assert pg_ready["display_label"] == "2026-10-11(111111[current])"
 
     page2 = result["iq_page2"]
-    assert page2["total"] == 6
+    assert page2["total"] == 7
     assert len(page2["items"]) == 2
     assert set(dates).isdisjoint(item["etl_date"] for item in page2["items"])
 
 
-def test_snapshot_list_dedupes_and_returns_available_backends(result):
+def test_snapshot_list_dedupes_ready_only_and_skip_boundaries(result):
     assert result["snap_status"] == 200
     body = result["snap_body"]
     assert len(body) == 3
     keys = [(x["wide_table_name"], x["version_hash"], x["etl_date"]) for x in body]
     assert len(keys) == len(set(keys))
-    assert body[1]["available_backends"] == ["duckdb", "postgresql"]
-    assert body[0]["available_backends"] == ["duckdb"]
+    mixed = body[0]
+    assert mixed["etl_date"] == "2026-10-11"
+    assert mixed["storage_backend"] == "postgresql"
+    assert mixed["available_backends"] == ["postgresql"]
+    assert body[2]["available_backends"] == ["duckdb", "postgresql"]
+    assert result["snap_skip_total"] == []
+    assert result["snap_skip_beyond"] == []
+    assert result["snap_negative_status"] == 422
 
 
-def test_version_detail_counts_preferred_ready_dates(result):
+def test_version_detail_counts_ready_dates_by_wide_table(result):
     assert result["detail_status"] == 200
-    assert result["detail_body"]["snapshot_count"] == 4
+    # dep PG ready：10-01..04 + 10-11 = 5；cust 同 hash 的 3 天不计入
+    assert result["detail_body"]["snapshot_count"] == 5
 
 
 def test_realtime_snapshot_list_dedupes(result):
@@ -316,5 +436,4 @@ def test_realtime_snapshot_list_dedupes(result):
 
 
 def test_pg_skipped_generation_has_no_phantom_count(result):
-    assert result["skip_only_duck_count"] == 0
     assert result["skip_duck_only_count"] == 0

@@ -196,6 +196,15 @@ class DuckdbParquetStore(WideTableStore):
         对账即 PG 与 Parquet 的行数 + 内容校验和比对（相当于每次同步内置一次双写对账）；
         expected_rows 给定时额外断言 PG 行数 == 期望行数（PG 快照记录的行数）。
         """
+        if direct_partition:
+            # both 直读：源分区必须与目标版本同宽表（允许旧版本复用），拒绝跨表误读
+            from .pg_partition import (
+                ensure_partition_for_wide_table,
+                split_version_table_name,
+            )
+
+            target_wide, _target_vh = split_version_table_name(table_name)
+            ensure_partition_for_wide_table(pg_table, target_wide, etl_date)
         if self._is_delegate():
             res = self._delegate().pull(
                 source_pg_table=pg_table, source_kind='partition',

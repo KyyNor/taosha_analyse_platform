@@ -234,7 +234,8 @@ class TestReconcilePairViaSessionFactory:
     def _pair(self):
         d = date(2026, 9, 10)
         pg = types.SimpleNamespace(
-            etl_date=d, parquet_file_path='cust_wide_table_abcdef12_20260910',
+            etl_date=d, wide_table_name='cust_wide_table', version_hash='abcdef12',
+            parquet_file_path='cust_wide_table_abcdef12_20260910',
             storage_backend='postgresql')
         duck = types.SimpleNamespace(
             etl_date=d, parquet_file_path='/data/wt/cust_wide_table_abcdef12',

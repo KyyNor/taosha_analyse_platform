@@ -226,8 +226,10 @@ async def get_version(
         ))
         indicator_dict[str(meta.get('indicator_task_id'))] = str(meta.get('version', 1))
 
-    # 查询快照数量（Issue #22：只统计首选 read_backend 的 ready 不同日期）
-    snapshot_count = WideTableVersionManager(db).get_ready_date_count(version_hash)
+    # 查询快照数量（Issue #22：只统计首选 read_backend 的 ready 不同日期，按宽表隔离）
+    snapshot_count = WideTableVersionManager(db).get_ready_date_count(
+        version_hash, wide_table_name=version.wide_table_name,
+    )
 
     # 查询已完成执行的ETL日期列表
     # 根据indicator_metadata中的indicator_task_id找到所有相关的运行进度
@@ -420,8 +422,8 @@ async def list_snapshots(
     wide_table_name: str = None,
     etl_date: str = None,
     status: str = None,
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0, description="跳过记录数"),
+    limit: int = Query(100, ge=1, description="返回记录数"),
     db: Session = Depends(get_db)
 ):
     """查询宽表快照列表

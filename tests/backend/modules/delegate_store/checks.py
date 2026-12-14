@@ -128,6 +128,19 @@ def check_ops_pull_staging_and_partition(tmp):
                               str(vdir / 'etl_date=2026-10-09'), 120, True), store.calls
 
 
+def check_ops_rejects_cross_table_partition(tmp):
+    """内部接口只接受同一宽表下的版本分区（允许旧版本，拒绝跨表）"""
+    ops, store = _ops(tmp)
+    _expect_ops_error('INVALID_ARGUMENT', lambda: ops.pull(
+        'cust_wide_table_1a2b3c4d_20261009', 'partition',
+        'dep_acct_wide_table_5e6f7a8b', ETL, 1))
+    assert store.calls == [], store.calls
+    # 同宽表旧版本允许复用
+    res = ops.pull('dep_acct_wide_table_1a2b3c4d_20261009', 'partition',
+                   'dep_acct_wide_table_5e6f7a8b', ETL, 1)
+    assert res['rows'] == 1, res
+
+
 def check_ops_translates_store_errors(tmp):
     from services.fraudhunter.wide_table_service.store.duckdb_parquet_store import (
         ReconcileError, TargetUniverseChangedError,

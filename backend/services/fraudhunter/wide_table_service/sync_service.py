@@ -185,7 +185,7 @@ class WideTableSyncService:
                 results.append(result)
                 if dual_write and store.name == 'postgresql':
                     pg_source = self._pg_source_for_duckdb(
-                        result, pg_table_name, old_pg_table, etl_date,
+                        result, wide_table_name, pg_table_name, old_pg_table, etl_date,
                     )
 
             _total_elapsed = time.perf_counter() - _total_start
@@ -274,20 +274,20 @@ class WideTableSyncService:
         return None, None
 
     @staticmethod
-    def _pg_source_for_duckdb(pg_result: Optional[Dict], pg_table_name: str,
-                              old_pg_table: Optional[str],
+    def _pg_source_for_duckdb(pg_result: Optional[Dict], wide_table_name: str,
+                              pg_table_name: str, old_pg_table: Optional[str],
                               etl_date: date) -> Optional[Dict]:
         """both 模式下 DuckDB 可直接拉取的 PG 数据源（无则返回 None，DuckDB 走自身路径）
 
         - PG 本版本快照 ready（本次新同步或已存在）→ 本版本当日**物理分区**
           （直读，不再对母表做 etl_date 过滤）；
         - PG 因"版本无变化且有可复用旧分区"跳过 → 该旧物理分区
-          （指标集合与本版本一致）。
-        只接受规范物理分区名；非法名称/日期直接放弃复用，走 DuckDB 自身路径。
+          （指标集合与本版本一致，允许同宽表旧版本）。
+        只接受可信宽表/版本/日期派生的规范物理分区；跨表/非法日期直接放弃复用。
         """
         from .store.pg_partition import (
             PgPartitionError,
-            ensure_partition_for_date,
+            ensure_partition_for_wide_table,
             partition_name_for_version_table,
         )
 
@@ -302,7 +302,10 @@ class WideTableSyncService:
                 }
             if (pg_result.get('skip_reason') == 'version_unchanged_with_reusable_base'
                     and old_pg_table):
-                partition = ensure_partition_for_date(old_pg_table, etl_date)
+                # 合法旧版本复用：必须是同一宽表、当日规范物理分区
+                partition = ensure_partition_for_wide_table(
+                    old_pg_table, wide_table_name, etl_date,
+                )
                 return {
                     'table': partition, 'rows': None,
                     'kind': 'reusable_base', 'is_partition': True,

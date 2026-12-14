@@ -62,7 +62,16 @@ class TestDedupeSnapshots:
 
         selected, backends = m.dedupe_snapshots([failed_pg, ready_duck], 'postgresql')[0]
         assert selected is ready_duck
-        assert backends == ['duckdb', 'postgresql']
+        assert backends == ['duckdb']
+
+    def test_available_backends_lists_only_ready_copies(self, monkeypatch):
+        m = _load(monkeypatch)
+        ready_pg = _snap(backend='postgresql', status='ready')
+        failed_duck = _snap(backend='duckdb', status='failed')
+
+        selected, backends = m.dedupe_snapshots([ready_pg, failed_duck], 'postgresql')[0]
+        assert selected is ready_pg
+        assert backends == ['postgresql']
 
     def test_cross_version_same_date_stays_separate(self, monkeypatch):
         m = _load(monkeypatch)

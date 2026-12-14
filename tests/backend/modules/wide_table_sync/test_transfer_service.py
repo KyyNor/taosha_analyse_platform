@@ -122,6 +122,17 @@ class TestPullPgPartitionSql:
                 tmp_path / "tmp", direct_partition=True,
             )
 
+    def test_write_from_pg_rejects_cross_table_direct_source(self, monkeypatch, tmp_path):
+        """both 复用入口：跨表物理分区在 COPY 前拒绝，不误读其他宽表"""
+        store, _ = _make_store(monkeypatch, tmp_path)
+        with pytest.raises(Exception, match="跨表"):
+            store.write_from_pg_table(
+                "cust_wide_table_abcd1234_20260819",
+                "dep_acct_wide_table_1a2b3c4d",
+                ETL,
+                direct_partition=True,
+            )
+
 
 class TestPushParquetToPg:
     def test_ensure_table_before_push(self, monkeypatch, tmp_path):

@@ -136,11 +136,17 @@ class ParquetOpsService:
         if expected_rows is not None and expected_rows < 0:
             raise ParquetOpsError('INVALID_ARGUMENT', f"expected_rows 非法: {expected_rows}")
         if source_kind == 'partition':
-            # 正式表迁移一律直读当日规范物理分区；拒绝母表/非分区源与 staging/delta
-            from .pg_partition import PgPartitionError, ensure_partition_for_date
+            # 正式表迁移一律直读当日规范物理分区；必须是同一宽表下的版本分区
+            # （允许旧版本复用），拒绝跨表、staging/delta 与错误日期。
+            from .pg_partition import (
+                PgPartitionError,
+                ensure_partition_for_wide_table,
+                split_version_table_name,
+            )
 
             try:
-                ensure_partition_for_date(source_pg_table, etl_date)
+                dest_wide, _dest_vh = split_version_table_name(version_dir_name)
+                ensure_partition_for_wide_table(source_pg_table, dest_wide, etl_date)
             except PgPartitionError as e:
                 raise ParquetOpsError('INVALID_ARGUMENT', str(e)) from e
         version_dir = self._version_dir(version_dir_name)
