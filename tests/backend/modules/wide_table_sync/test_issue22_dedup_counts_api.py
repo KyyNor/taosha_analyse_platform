@@ -3,7 +3,8 @@
 覆盖 owner 确认的口径与复核阻断：
 - 晋升/版本详情只统计首选 read_backend 的 ready 不同日期；
 - 仅备用库就绪不计入；双写 15 天不按行数翻倍；首选切换后按新读后端统计；
-- **目标零天绝不晋升、不清旧表**；计数按宽表 + 版本隔离（跨表同 hash 不串数）；
+- **目标零天绝不晋升、不清旧表**；current 存在但首选库 0 天时，
+  target=1..29 按 owner 规则允许晋升并清理旧版本数据；计数按宽表 + 版本隔离；
 - 指标日期列表与快照列表按 (宽表, 版本, 日期) 去重后再分页/计 total，
   available_backends 只列 ready 副本，display_label 不追加存储信息；
 - both 直读 PG 物理分区：ready 用本版本分区，跳过生成时允许同宽表旧版本分区，
@@ -205,8 +206,8 @@ seed_dates(db, '99999999', 5, ('duckdb',))
 results['skip_duck_only_count'] = count_ready_dates(
     db, '99999999', wide_table_name=WT)
 
-# 边界准备：current 存在但首选库 0 天、target=1..29 → 现有比例阈值退化
-# 产品新规则待 owner，先记录行为与旧表清理证据，不在实现里自行决定。
+# owner 规则：current 存在但首选库 0 天、target=1..29 时比例阈值退化为 0，
+# 按现有规则允许晋升并清理旧版本数据；target 0 天仍禁止（见 zero_zero）。
 degraded = []
 for target_days in (1, 29):
     db = fresh_db()
@@ -215,14 +216,20 @@ for target_days in (1, 29):
     seed_dates(db, '11111111', 5, ('duckdb',))       # 首选 PG 0 天
     seed_dates(db, '22222222', target_days, ('postgresql',))
     drop_calls = []
+    promoted = run_promote(db, drop_calls) is not None
+    deleted_old = db.query(FraudHunterWideTableSnapshot).filter_by(
+        version_hash='11111111', status='deleted').count()
     degraded.append({{
         'target_days': target_days,
         'counts': [
             count_ready_dates(db, '11111111', wide_table_name=WT),
             count_ready_dates(db, '22222222', wide_table_name=WT),
         ],
-        'promoted': run_promote(db, drop_calls) is not None,
+        'promoted': promoted,
         'drop_calls': drop_calls,
+        'target_status': version_status(db, '22222222'),
+        'old_current_status': version_status(db, '11111111'),
+        'deleted_old_snapshots': deleted_old,
     }})
 results['degraded_threshold'] = degraded
 
@@ -464,17 +471,16 @@ def test_counts_are_isolated_by_wide_table(result):
     assert result["cross_table"] == {"dep_count": 3, "unfiltered_count": 8}
 
 
-@pytest.mark.xfail(
-    reason="产品规则待 owner：current_count=0、target=1..29 时比例阈值为 0",
-    strict=False,
-)
-def test_degraded_threshold_waits_for_product_decision(result):
-    """边界准备：记录 current_count=0 的退化行为；规则确定后把 xfail 转正。"""
+def test_degraded_threshold_promotes_and_cleans_by_rule(result):
+    """owner 规则：current_count=0、target=1..29 允许晋升并清理旧版本数据。"""
     for case in result["degraded_threshold"]:
-        assert case["counts"][0] == 0
         assert case["target_days"] in (1, 29)
-        assert case["promoted"] is False
-        assert case["drop_calls"] == []
+        assert case["counts"] == [0, case["target_days"]]
+        assert case["promoted"] is True
+        assert case["target_status"] == "current"
+        assert case["old_current_status"] == "history"
+        assert case["drop_calls"] == [["drop_table", "dep_acct_wide_table_11111111"]]
+        assert case["deleted_old_snapshots"] == 5
 
 
 def test_existing_promotion_rules_still_apply(result):
