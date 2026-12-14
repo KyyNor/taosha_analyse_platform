@@ -500,6 +500,14 @@ class WideTableVersionManager:
 
         # 计算切换阈值（保留既有非零规则）
         threshold = current_count * promote_threshold if current_version else 1
+        if current_version and current_count == 0:
+            # 边界准备：current 存在但首选库 0 天时比例阈值退化为 0；
+            # 新产品规则待 owner 决定，这里只显式告警，不擅自改变既有行为。
+            logger.warning(
+                f"[版本晋升待定] {wide_table_name}: current就绪日期=0, "
+                f"target就绪日期={target_count}，当前比例阈值退化为 0；"
+                f"新产品规则未定，请勿依据该结果清理旧表"
+            )
 
         if target_count < threshold and target_count < 30:
             logger.info(

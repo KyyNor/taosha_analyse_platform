@@ -164,6 +164,24 @@ def ensure_version_dir_for_wide_table(value: Optional[str], wide_table_name: str
     return value
 
 
+def ensure_version_dir_within_storage(
+    value,
+    storage_root,
+    wide_table_name: str,
+) -> str:
+    """校验 Parquet 版本目录同时在 storage_path 边界内且属于同一宽表。"""
+    from pathlib import Path
+
+    root = Path(storage_root).resolve()
+    path = Path(value).resolve()
+    if path.parent != root:
+        raise PgPartitionError(
+            f"Parquet 版本目录越界: {value!r}（storage_path={root}）"
+        )
+    ensure_version_dir_for_wide_table(path.name, wide_table_name)
+    return str(path)
+
+
 def pg_source_select(
     table_name: str,
     etl_date,

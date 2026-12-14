@@ -33,6 +33,7 @@ from services.fraudhunter.wide_table_service import transfer_service as ts
 
 ETL = date(2026, 10, 9)
 results = {{}}
+STORAGE_ROOT = Path(tempfile.mkdtemp(prefix='issue22_transfer_'))
 
 class _DummyDB:
     pass
@@ -45,12 +46,19 @@ ts.get_db_session = _fake_session
 manager = MagicMock()
 analyze_db_utils.AnalyzeDBPartitionManager = manager
 
-def _service(snapshot_factory, manager_exists=True):
+def _service(snapshot_factory, manager_exists=True, source_version_status='current'):
+    storage_dir = STORAGE_ROOT
     svc = ts.WideTableTransferService()
     svc._duck_store = MagicMock()
-    svc._duck_store.version_dir.side_effect = lambda table: Path('/tmp/parquet') / table
+    svc._duck_store._duck_compute_mode.return_value = 'local'
+    svc._duck_store.storage_path = storage_dir
+    svc._duck_store.version_dir.side_effect = lambda table: storage_dir / table
     svc._duck_store.date_dir.side_effect = (
-        lambda table, d: Path('/tmp/parquet') / table / f'etl_date={{d}}')
+        lambda table, d: storage_dir / table / f'etl_date={{d}}')
+    svc._get_version = lambda db, wt, vh: (
+        SimpleNamespace(status=source_version_status)
+        if source_version_status else None
+    )
     svc._find_snapshot = snapshot_factory
     svc._upsert_generating_snapshot = lambda db, wt, vh, d, backend: 1
     svc._mark_snapshot_ready = lambda db, sid, **kwargs: None
@@ -107,7 +115,7 @@ for wt, vh, dates in (
 results['bad_inputs'] = bad
 
 # 4) duckdb2pg：以源快照实际 Parquet 目录与版本为准，目标分区按规范派生
-tmp = Path(tempfile.mkdtemp())
+tmp = STORAGE_ROOT
 version_dir = tmp / 'dep_acct_wide_table_aaaa1111'
 (version_dir / 'etl_date=2026-10-09').mkdir(parents=True)
 calls = []
@@ -134,6 +142,46 @@ svc._duck_store.push_parquet_to_pg.side_effect = (
 results['duck2pg_cross_table'] = svc.transfer(
     'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'duckdb2pg', overwrite=True)
 results['duck2pg_cross_table_calls'] = calls
+
+# 4c) duckdb2pg 源目录越界（同宽但不在 storage_path 下）：跳过，不读取外部目录
+outside_dir = Path('/tmp/issue22_outside_storage/dep_acct_wide_table_aaaa1111')
+(outside_dir / 'etl_date=2026-10-09').mkdir(parents=True, exist_ok=True)
+svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
+    version_hash='aaaa1111', wide_table_name=wt,
+    parquet_file_path=str(outside_dir)))
+svc._get_version_metadata = lambda db, vh: {{}}
+calls = []
+svc._duck_store.push_parquet_to_pg.side_effect = (
+    lambda *a, **k: calls.append('push'))
+results['duck2pg_outside'] = svc.transfer(
+    'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'duckdb2pg', overwrite=True)
+results['duck2pg_outside_calls'] = calls
+
+# 4d) duckdb2pg 同宽旧版本目录：合法候选/元数据存在时允许（零拷贝复用）
+old_dir = STORAGE_ROOT / 'dep_acct_wide_table_bbbb2222'
+(old_dir / 'etl_date=2026-10-09').mkdir(parents=True, exist_ok=True)
+svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
+    version_hash='aaaa1111', wide_table_name=wt,
+    parquet_file_path=str(old_dir)))
+svc._get_version_metadata = lambda db, vh: {{}}
+calls = []
+svc._duck_store.push_parquet_to_pg.side_effect = (
+    lambda vdir, d, table, metadata: (calls.append((str(vdir), table)) or 9))
+results['duck2pg_old_same_wide'] = svc.transfer(
+    'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'duckdb2pg', overwrite=True)
+results['duck2pg_old_same_wide_calls'] = calls
+
+# 4e) 同宽旧版本目录但版本元数据不存在/非候选：拒绝
+svc = _service(lambda db, wt, vh, d, backend: SimpleNamespace(
+    version_hash='aaaa1111', wide_table_name=wt,
+    parquet_file_path=str(old_dir)), source_version_status=None)
+svc._get_version_metadata = lambda db, vh: {{}}
+calls = []
+svc._duck_store.push_parquet_to_pg.side_effect = (
+    lambda *a, **k: calls.append('push'))
+results['duck2pg_old_no_meta'] = svc.transfer(
+    'dep_acct_wide_table', 'bbbb2222', ['2026-10-09'], 'duckdb2pg', overwrite=True)
+results['duck2pg_old_no_meta_calls'] = calls
 
 print('RESULT_JSON=' + json.dumps(results, default=str, ensure_ascii=False))
 """
@@ -162,13 +210,12 @@ def test_pg2duckdb_uses_actual_source_version_and_direct_partition(result):
     assert body["status"] == "transferred"
     assert body["row_count"] == 7
     assert body["pg_partition"] == "dep_acct_wide_table_aaaa1111_20261009"
-    assert result["pg2duck_calls"] == [[
-        "pull",
-        "dep_acct_wide_table_aaaa1111_20261009",
-        "2026-10-09",
-        "/tmp/parquet/dep_acct_wide_table_aaaa1111/etl_date=2026-10-09",
-        {"direct_partition": True},
-    ]]
+    (pull,) = result["pg2duck_calls"]
+    assert pull[0:3] == [
+        "pull", "dep_acct_wide_table_aaaa1111_20261009", "2026-10-09"]
+    assert pull[3].endswith(
+        "/dep_acct_wide_table_aaaa1111/etl_date=2026-10-09")
+    assert pull[4] == {"direct_partition": True}
 
 
 def test_pg2duckdb_rejects_cross_version_source_path(result):
@@ -205,3 +252,25 @@ def test_duckdb2pg_rejects_cross_table_source_dir(result):
     assert body["status"] == "skipped"
     assert "跨表" in body["detail"]
     assert result["duck2pg_cross_table_calls"] == []
+
+
+def test_duckdb2pg_rejects_source_dir_outside_storage_path(result):
+    body = result["duck2pg_outside"][0]
+    assert body["status"] == "skipped"
+    assert "越界" in body["detail"]
+    assert result["duck2pg_outside_calls"] == []
+
+
+def test_duckdb2pg_allows_old_same_wide_with_metadata(result):
+    body = result["duck2pg_old_same_wide"][0]
+    assert body["status"] == "transferred"
+    version_dir, table = result["duck2pg_old_same_wide_calls"][0]
+    assert version_dir.endswith("dep_acct_wide_table_bbbb2222")
+    assert table == "dep_acct_wide_table_aaaa1111"
+
+
+def test_duckdb2pg_rejects_old_dir_without_candidate_metadata(result):
+    body = result["duck2pg_old_no_meta"][0]
+    assert body["status"] == "skipped"
+    assert "无合法元数据" in body["detail"]
+    assert result["duck2pg_old_no_meta_calls"] == []

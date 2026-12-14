@@ -246,7 +246,7 @@ URL = "/api/taosha/v1/fraudhunter/internal/wide-table-store/parquet"
 def check_routes_token_guard(tmp):
     ops, _ = _ops(tmp)
     client = _client(ops)
-    body = {'version_dir_name': 'wt_x', 'etl_date': '2026-10-09'}
+    body = {'version_dir_name': 'wt_1a2b3c4d', 'etl_date': '2026-10-09'}
     old = settings.fraudhunter_internal_api_token
     try:
         settings.fraudhunter_internal_api_token = ''

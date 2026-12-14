@@ -105,6 +105,11 @@ class DuckdbParquetStore(WideTableStore):
         """版本目录: {storage_path}/{wide_table_name}_{version_hash[:8]}"""
         return self._storage_path / table_name
 
+    @property
+    def storage_path(self) -> Path:
+        """Parquet 根目录（调用方做路径边界校验用）"""
+        return self._storage_path
+
     def date_dir(self, table_name: str, etl_date: date) -> Path:
         """日期目录: {version_dir}/etl_date=YYYY-MM-DD"""
         return self.version_dir(table_name) / f"etl_date={etl_date.strftime('%Y-%m-%d')}"
@@ -388,6 +393,14 @@ class DuckdbParquetStore(WideTableStore):
 
         date_dir = Path(version_dir) / f"etl_date={etl_date.strftime('%Y-%m-%d')}"
         result = {'exists': False, 'rows': 0, 'error': None, 'version_dir': str(version_dir)}
+        # 版本目录必须直接位于 storage_path 下（跨环境挂载仍保持同一 config 路径）
+        storage_root = self._storage_path.resolve()
+        resolved_version_dir = Path(version_dir).resolve()
+        if resolved_version_dir.parent != storage_root:
+            result['error'] = (
+                f"版本目录越界: {version_dir}（storage_path={storage_root}）"
+            )
+            return result
         if not any(date_dir.glob("*.parquet")):
             return result
         result['exists'] = True

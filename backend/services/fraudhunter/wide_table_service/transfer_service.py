@@ -24,8 +24,10 @@ from .store.duckdb_parquet_store import DuckdbParquetStore
 from .store.pg_partition import (
     PgPartitionError,
     ensure_version_dir_for_wide_table,
+    ensure_version_dir_within_storage,
     parse_etl_date,
     resolve_physical_partition,
+    split_version_table_name,
     validate_identifier,
     validate_version_hash,
     version_table_name,
@@ -213,8 +215,33 @@ class WideTableTransferService:
                 actual_version_hash = validate_version_hash(source_snapshot.version_hash)
                 pg_table = version_table_name(wide_table_name, actual_version_hash)
                 version_dir = Path(source_snapshot.parquet_file_path)
-                # 路径归属：允许零拷贝复用同宽表旧版本目录，拒绝跨表目录
-                ensure_version_dir_for_wide_table(version_dir.name, wide_table_name)
+                if self._duck_store._duck_compute_mode() == 'delegate':
+                    # delegate 的目录在淘沙服务端，边界由内部接口校验
+                    ensure_version_dir_for_wide_table(
+                        version_dir.name, wide_table_name,
+                    )
+                else:
+                    version_dir = Path(ensure_version_dir_within_storage(
+                        version_dir, self._duck_store.storage_path, wide_table_name,
+                    ))
+                source_wide, source_vh = split_version_table_name(version_dir.name)
+                # 旧版本目录必须有版本元数据且属于 current/history 合法候选；
+                # 本版本目录本身由快照 FK 保证存在。
+                if source_vh != actual_version_hash[:8]:
+                    source_version = self._get_version(
+                        db, source_wide, source_vh,
+                    )
+                    if not source_version or source_version.status not in (
+                        'current', 'history',
+                    ):
+                        return {
+                            "etl_date": str(etl_date),
+                            "status": "skipped",
+                            "detail": (
+                                f"源Parquet目录版本无合法元数据: "
+                                f"{source_wide}/{source_vh}"
+                            ),
+                        }
             except (PgPartitionError, TypeError) as e:
                 return {
                     "etl_date": str(etl_date),
@@ -363,6 +390,15 @@ class WideTableTransferService:
         snapshot.status = 'failed'
         snapshot.error_message = error[:1000]
         db.commit()
+
+    @staticmethod
+    def _get_version(db, wide_table_name: str, version_hash: str):
+        from sqlalchemy import and_
+
+        return db.query(FraudHunterWideTableVersion).filter(and_(
+            FraudHunterWideTableVersion.wide_table_name == wide_table_name,
+            FraudHunterWideTableVersion.version_hash == version_hash,
+        )).first()
 
     @staticmethod
     def _get_version_metadata(db, version_hash: str) -> dict:

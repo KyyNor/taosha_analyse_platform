@@ -23,6 +23,7 @@ def _load_reconcile_job(monkeypatch, offline_store='both'):
     config_module = types.ModuleType("utils.config")
     config_module.settings = types.SimpleNamespace(
         fraudhunter_wide_table_offline_store=offline_store,
+        fraudhunter_wide_table_duckdb_storage_path='/data/wt',
     )
     logger_module = types.ModuleType("utils.logger")
     logger_module.logger = types.SimpleNamespace(

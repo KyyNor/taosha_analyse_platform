@@ -55,14 +55,20 @@ def _reconcile_pair(pg_snapshot, duck_snapshot) -> dict:
     from services.fraudhunter.wide_table_service.store.pg_partition import (
         resolve_physical_partition,
         pg_source_relation,
+        ensure_version_dir_within_storage,
     )
 
     etl_date = pg_snapshot.etl_date
     date_str = etl_date.strftime('%Y-%m-%d')
     if not duck_snapshot.parquet_file_path:
         raise ValueError(f"duckdb 快照缺少 parquet_file_path: {duck_snapshot}")
+    # duckdb 快照目录必须属于同一宽表且在 storage_path 边界内，避免对账误读
+    storage_root = settings.fraudhunter_wide_table_duckdb_storage_path
+    duck_version_dir = ensure_version_dir_within_storage(
+        duck_snapshot.parquet_file_path, storage_root, pg_snapshot.wide_table_name,
+    )
     parquet_glob = (
-        f"{duck_snapshot.parquet_file_path}/etl_date={date_str}/*.parquet"
+        f"{duck_version_dir}/etl_date={date_str}/*.parquet"
     )
     parquet_relation = f"read_parquet('{parquet_glob}', hive_partitioning=false)"
 

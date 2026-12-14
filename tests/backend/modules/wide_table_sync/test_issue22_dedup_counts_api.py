@@ -205,28 +205,124 @@ seed_dates(db, '99999999', 5, ('duckdb',))
 results['skip_duck_only_count'] = count_ready_dates(
     db, '99999999', wide_table_name=WT)
 
+# 边界准备：current 存在但首选库 0 天、target=1..29 → 现有比例阈值退化
+# 产品新规则待 owner，先记录行为与旧表清理证据，不在实现里自行决定。
+degraded = []
+for target_days in (1, 29):
+    db = fresh_db()
+    add_version(db, '11111111', 'current')
+    add_version(db, '22222222', 'target')
+    seed_dates(db, '11111111', 5, ('duckdb',))       # 首选 PG 0 天
+    seed_dates(db, '22222222', target_days, ('postgresql',))
+    drop_calls = []
+    degraded.append({{
+        'target_days': target_days,
+        'counts': [
+            count_ready_dates(db, '11111111', wide_table_name=WT),
+            count_ready_dates(db, '22222222', wide_table_name=WT),
+        ],
+        'promoted': run_promote(db, drop_calls) is not None,
+        'drop_calls': drop_calls,
+    }})
+results['degraded_threshold'] = degraded
+
+# 原规则回归：无 current 初建（target 1 天即晋升）
+db = fresh_db()
+add_version(db, '22222222', 'target')
+seed_dates(db, '22222222', 1, ('postgresql',))
+drop_calls = []
+results['initial_no_current'] = {{
+    'promoted': run_promote(db, drop_calls) is not None,
+    'drop_calls': drop_calls,
+}}
+
+# 原规则回归：current>0 且 target 达 50% 阈值仍晋升
+db = fresh_db()
+add_version(db, '11111111', 'current')
+add_version(db, '22222222', 'target')
+seed_dates(db, '11111111', 10, ('postgresql',))
+seed_dates(db, '22222222', 5, ('postgresql',))
+drop_calls = []
+results['normal_promotion'] = {{
+    'counts': [
+        count_ready_dates(db, '11111111', wide_table_name=WT),
+        count_ready_dates(db, '22222222', wide_table_name=WT),
+    ],
+    'promoted': run_promote(db, drop_calls) is not None,
+    'drop_calls': drop_calls,
+}}
+
+# zero-copy 来源：合法候选同宽目录可用；跨表目录拒绝且不探测
+from contextlib import contextmanager
+import services.fraudhunter.wide_table_service.sync_service as sync_service_module
+
+@contextmanager
+def _yield_current_db():
+    yield db
+
+sync_service_module.get_db_session = _yield_current_db
+
+
+class _FakeProbeStore:
+    def __init__(self):
+        self.calls = []
+
+    def probe_parquet(self, version_dir, etl_date):
+        self.calls.append(str(version_dir))
+        return {{'exists': True, 'rows': 3, 'error': None,
+                 'version_dir': str(version_dir)}}
+
+sync_service = WideTableSyncService.__new__(WideTableSyncService)
+db = fresh_db()
+add_version(db, 'aaaa1111', 'current')
+add_snap(db, 'aaaa1111', ETL, 'duckdb')
+legal_store = _FakeProbeStore()
+legal = sync_service._find_duckdb_copy_source(
+    legal_store, WT, ETL,
+    [{{'version_hash': 'aaaa1111', 'indicator_metadata': {{'1': {{}}}}}}],
+)
+db.query(FraudHunterWideTableSnapshot).filter_by(version_hash='aaaa1111').first() \
+    .parquet_file_path = 'cust_wide_table_aaaa1111'
+db.commit()
+cross_store = _FakeProbeStore()
+cross = sync_service._find_duckdb_copy_source(
+    cross_store, WT, ETL,
+    [{{'version_hash': 'aaaa1111', 'indicator_metadata': {{'1': {{}}}}}}],
+)
+results['zero_copy'] = {{
+    'legal_table': legal[0],
+    'legal_metadata': legal[1],
+    'legal_probes': legal_store.calls,
+    'cross': cross,
+    'cross_probes': cross_store.calls,
+}}
+
 # ---------------------------------------------------------------------------
 # 2) both 直读物理分区：ready / 同宽表旧版本复用 / 跨表拒绝
 # ---------------------------------------------------------------------------
 results['pg_source'] = {{
     'ready': WideTableSyncService._pg_source_for_duckdb(
         {{'status': 'ready', 'row_count': 10}}, 'dep_acct_wide_table',
-        'dep_acct_wide_table_5e6f7a8b', None, ETL),
+        'dep_acct_wide_table_5e6f7a8b', None, None, ETL),
     'skip_same_wide': WideTableSyncService._pg_source_for_duckdb(
         {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
         'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
-        'dep_acct_wide_table_1a2b3c4d_20261009', ETL),
+        'dep_acct_wide_table_1a2b3c4d_20261009', '1a2b3c4d', ETL),
+    'skip_non_candidate': WideTableSyncService._pg_source_for_duckdb(
+        {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
+        'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
+        'dep_acct_wide_table_5e6f7a8b_20261009', '1a2b3c4d', ETL),
     'skip_cross_table': WideTableSyncService._pg_source_for_duckdb(
         {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
         'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
-        'cust_wide_table_1a2b3c4d_20261009', ETL),
+        'cust_wide_table_1a2b3c4d_20261009', '1a2b3c4d', ETL),
     'skip_staging': WideTableSyncService._pg_source_for_duckdb(
         {{'status': 'skipped', 'skip_reason': 'version_unchanged_with_reusable_base'}},
         'dep_acct_wide_table', 'dep_acct_wide_table_5e6f7a8b',
-        '_staging_bad_20261009', ETL),
+        '_staging_bad_20261009', '1a2b3c4d', ETL),
     'failed': WideTableSyncService._pg_source_for_duckdb(
         {{'status': 'failed'}}, 'dep_acct_wide_table',
-        'dep_acct_wide_table_5e6f7a8b', None, ETL),
+        'dep_acct_wide_table_5e6f7a8b', None, None, ETL),
 }}
 
 # ---------------------------------------------------------------------------
@@ -368,6 +464,39 @@ def test_counts_are_isolated_by_wide_table(result):
     assert result["cross_table"] == {"dep_count": 3, "unfiltered_count": 8}
 
 
+@pytest.mark.xfail(
+    reason="产品规则待 owner：current_count=0、target=1..29 时比例阈值为 0",
+    strict=False,
+)
+def test_degraded_threshold_waits_for_product_decision(result):
+    """边界准备：记录 current_count=0 的退化行为；规则确定后把 xfail 转正。"""
+    for case in result["degraded_threshold"]:
+        assert case["counts"][0] == 0
+        assert case["target_days"] in (1, 29)
+        assert case["promoted"] is False
+        assert case["drop_calls"] == []
+
+
+def test_existing_promotion_rules_still_apply(result):
+    # 无 current 初建：target 1 天即可晋升
+    assert result["initial_no_current"]["promoted"] is True
+    assert result["initial_no_current"]["drop_calls"] == []
+    # current>0：target 达到 50% 阈值仍晋升，并清理旧 current 表
+    normal = result["normal_promotion"]
+    assert normal["counts"] == [10, 5]
+    assert normal["promoted"] is True
+    assert normal["drop_calls"] == [["drop_table", "dep_acct_wide_table_11111111"]]
+
+
+def test_zero_copy_source_requires_same_wide_candidate(result):
+    zc = result["zero_copy"]
+    assert zc["legal_table"] == "dep_acct_wide_table_aaaa1111"
+    assert zc["legal_metadata"] == {"1": {}}
+    assert zc["legal_probes"] == ["dep_acct_wide_table_aaaa1111"]
+    assert zc["cross"] == [None, None]
+    assert zc["cross_probes"] == []
+
+
 def test_both_reads_pg_physical_partition_and_rejects_cross_table(result):
     source = result["pg_source"]
     assert source["ready"] == {
@@ -379,6 +508,8 @@ def test_both_reads_pg_physical_partition_and_rejects_cross_table(result):
     assert source["skip_same_wide"]["table"] == (
         "dep_acct_wide_table_1a2b3c4d_20261009")
     assert source["skip_same_wide"]["is_partition"] is True
+    # 同宽但非候选版本：即使分区名合法/同日，也拒绝复用
+    assert source["skip_non_candidate"] is None
     assert source["skip_cross_table"] is None
     assert source["skip_staging"] is None
     assert source["failed"] is None

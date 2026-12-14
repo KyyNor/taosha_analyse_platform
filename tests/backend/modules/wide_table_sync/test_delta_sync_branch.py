@@ -184,7 +184,11 @@ def test_sync_wide_table_skips_unchanged_metadata_with_reusable_base(monkeypatch
     monkeypatch.setattr(
         service,
         "_find_copy_source",
-        lambda *args: ("dep_acct_wide_table_base_20260102", target_metadata),
+        lambda *args: (
+            "dep_acct_wide_table_base_20260102",
+            target_metadata,
+            "basehash12345678",
+        ),
     )
     monkeypatch.setattr(service, "_create_generating_snapshot", lambda *args, **kwargs: 123)
 
@@ -236,7 +240,7 @@ def test_find_copy_source_logs_when_no_candidates(monkeypatch):
         [],
     )
 
-    assert result == (None, None)
+    assert result == (None, None, None)
     assert any("reason=no_copy_candidates" in message for message in warnings)
     assert any("首次同步" in message for message in warnings)
 
@@ -276,7 +280,7 @@ def test_find_copy_source_logs_each_rejection_reason(monkeypatch):
         ],
     )
 
-    assert result == (None, None)
+    assert result == (None, None, None)
     combined_info = "\n".join(info_logs)
     combined_warning = "\n".join(warning_logs)
     assert "reason=missing_version_hash" in combined_info
@@ -324,7 +328,8 @@ def test_find_copy_source_logs_selected_partition(monkeypatch):
         ],
     )
 
-    assert result == ("loan_acct_wide_table_usable12_20260811", metadata)
+    assert result == (
+        "loan_acct_wide_table_usable12_20260811", metadata, "usable12abcdef")
     selected_log = "\n".join(info_logs)
     assert "选中可复用旧分区" in selected_log
     assert "row_count=42" in selected_log

@@ -123,6 +123,13 @@ class ParquetOpsService:
     # 动作
     # ------------------------------------------------------------------
     def probe(self, version_dir_name: str, etl_date: date) -> dict:
+        # 版本目录必须是 {wide_table}_{version_hash}，且路径在 storage_path 下
+        from .pg_partition import PgPartitionError, split_version_table_name
+
+        try:
+            split_version_table_name(version_dir_name)
+        except PgPartitionError as e:
+            raise ParquetOpsError('INVALID_ARGUMENT', str(e)) from e
         version_dir = self._version_dir(version_dir_name)
         result = self.store.probe_parquet(str(version_dir), etl_date)
         result['version_dir'] = str(version_dir)
