@@ -13,8 +13,7 @@ interface CodeBlockProps {
 }
 
 /**
- * 只读代码高亮展示块，基于 react-syntax-highlighter (Prism)。
- * 复用 components/agent/MarkdownBlock.tsx 的 vscDarkPlus 主题以保持视觉一致。
+ * 只读代码高亮展示块，基于 react-syntax-highlighter (Prism)，使用 vscDarkPlus 主题。
  */
 export function CodeBlock({ code, language = "sql", className }: CodeBlockProps) {
   return (
