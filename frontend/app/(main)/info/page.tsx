@@ -8,6 +8,9 @@
 import { useSearchParams, useRouter } from 'next/navigation'
 import { useEffect, useState, Suspense } from 'react'
 import { AlertCircle, Lock, Clock, User, RefreshCw, Home } from 'lucide-react'
+import Link from 'next/link'
+import { getFirstAccessibleNavLink } from '@/components/layout/Header'
+import { useAuth } from '@/hooks/useAuth'
 
 // 定义信息类型
 type InfoReason = 'no_token' | 'invalid_token' | 'expired_token' | 'no_permission' | 'page_not_found'
@@ -71,6 +74,21 @@ const INFO_CONFIG = {
   }
 }
 
+const primaryActionClass = 'w-full flex items-center justify-center px-4 py-2 border border-transparent rounded-md shadow-sm bg-blue-600 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-colors'
+
+function AccessiblePageLink() {
+  const { accessiblePages, isAdmin } = useAuth({ redirectOnFailure: false })
+  const link = getFirstAccessibleNavLink(accessiblePages, isAdmin)
+
+  if (!link) return null
+
+  return (
+    <Link href={link.href} className={primaryActionClass}>
+      前往{link.label}
+    </Link>
+  )
+}
+
 function InfoPageContent() {
   const searchParams = useSearchParams()
   const router = useRouter()
@@ -84,6 +102,7 @@ function InfoPageContent() {
   // 获取配置
   const config = INFO_CONFIG[reason] || INFO_CONFIG.no_token
   const IconComponent = config.icon
+  const showAccessiblePage = reason === 'no_permission' || reason === 'page_not_found'
   
   useEffect(() => {
     setMounted(true)
@@ -178,13 +197,12 @@ function InfoPageContent() {
             </button>
           )}
           
-          <button
-            onClick={handleGoHome}
-            className="w-full flex items-center justify-center px-4 py-2 border border-transparent rounded-md shadow-sm bg-blue-600 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-colors"
-          >
-            <Home className="h-4 w-4 mr-2" />
-            返回首页
-          </button>
+          {showAccessiblePage ? <AccessiblePageLink /> : (
+            <button onClick={handleGoHome} className={primaryActionClass}>
+              <Home className="h-4 w-4 mr-2" />
+              返回首页
+            </button>
+          )}
         </div>
         
         {/* 帮助信息 */}

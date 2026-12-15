@@ -126,11 +126,11 @@ def prepare_python_packages():
 
     # 生成 requirements.txt
     requirements_path = TARGET_DIR / "backend" / "requirements.txt"
-    print_info("正在生成 requirements.txt...")
+    print_info("正在从 uv.lock 导出生产依赖...")
 
     if not run_command([
-        sys.executable, "-m", "uv", "pip", "compile",
-        str(PROJECT_ROOT / "pyproject.toml"),
+        "uv", "export", "--locked",
+        "--no-dev", "--no-emit-project", "--no-hashes",
         "-o", str(requirements_path)
     ], cwd=PROJECT_ROOT):
         print_error("生成 requirements.txt 失败")

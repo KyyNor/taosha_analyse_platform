@@ -44,7 +44,7 @@ async def get_current_user(
         )
     
     if not authorization.startswith("Bearer "):
-        logger.warning(f"Authorization header格式错误: {authorization[:20]}...")
+        logger.warning("Authorization header格式错误")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authorization header format",

@@ -167,11 +167,12 @@ async def assign_permissions(
         )
 
         if success:
-            logger.info(f"管理员 {admin_user.user_id} 为实体 {request.entity_id} 分配了 {len(request.page_ids)} 个页面权限")
+            assigned_pages = len(set(request.page_ids))
+            logger.info(f"管理员 {admin_user.user_id} 为实体 {request.entity_id} 分配了 {assigned_pages} 个页面权限")
             return {
                 "message": "权限分配成功",
                 "entity_id": request.entity_id,
-                "assigned_pages": len(request.page_ids)
+                "assigned_pages": assigned_pages
             }
 
         raise HTTPException(

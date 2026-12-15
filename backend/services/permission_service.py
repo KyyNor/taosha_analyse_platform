@@ -207,11 +207,15 @@ class EntityService:
     def assign_page_permissions(self, entity_id: str, page_ids: List[str]) -> bool:
         """为实体分配页面权限"""
         try:
-            # 先删除现有权限
-            self.repo.delete_permissions_by_entity_id(entity_id)
-            
-            # 创建新权限
-            for page_id in page_ids:
+            if not self.repo.get_entity_by_id(entity_id, for_update=True):
+                return False
+
+            active_page_ids = {page.id for page in self.repo.get_all_pages()}
+            if not active_page_ids or not active_page_ids.issuperset(page_ids):
+                return False
+
+            self.repo.delete_active_entity_permissions(entity_id, active_page_ids)
+            for page_id in dict.fromkeys(page_ids):
                 permission = SystemPermission(
                     id=str(uuid.uuid4()),
                     entity_id=entity_id,
