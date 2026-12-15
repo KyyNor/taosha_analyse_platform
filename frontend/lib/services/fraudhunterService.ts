@@ -490,6 +490,8 @@ export interface WideTableSnapshot {
   etl_date: string;
   version_hash?: string;
   parquet_file_path: string;
+  storage_backend?: string;
+  available_backends?: string[];
   file_size_bytes?: number;
   row_count?: number;
   column_count?: number;

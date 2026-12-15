@@ -77,6 +77,7 @@ def _load_store_modules(monkeypatch, offline_store="postgresql", pyspark_enabled
 
     base_module = _exec("base.py", "services.fraudhunter.wide_table_service.store.base")
     pg_module = _exec("pg_store.py", "services.fraudhunter.wide_table_service.store.pg_store")
+    _exec("pg_partition.py", "services.fraudhunter.wide_table_service.store.pg_partition")
     duckdb_module = _exec(
         "duckdb_parquet_store.py",
         "services.fraudhunter.wide_table_service.store.duckdb_parquet_store",

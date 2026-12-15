@@ -185,6 +185,10 @@ class WideTableSnapshotInfo(BaseModel):
     version_hash: Optional[str] = Field(None, description="版本号(实时指标为NULL)")
     parquet_file_path: str = Field(..., description="存储位置（PG表名或Parquet目录，由storage_backend决定）")
     storage_backend: str = Field('postgresql', description="存储后端: postgresql/duckdb")
+    available_backends: list[str] = Field(
+        default_factory=list,
+        description="该业务键(宽表/版本/日期)下可用的存储后端；列表已按首选后端去重",
+    )
     file_size_bytes: Optional[int] = Field(None, description="文件大小(字节)")
     row_count: Optional[int] = Field(None, description="行数")
     column_count: Optional[int] = Field(None, description="列数")

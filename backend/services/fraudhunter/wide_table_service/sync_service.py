@@ -150,7 +150,7 @@ class WideTableSyncService:
             effective_candidates = copy_candidates or []
 
             with _stage_timer("03_差异计算与复制源查找", wide_table_name, etl_date):
-                old_pg_table, old_meta = self._find_copy_source(
+                old_pg_table, old_meta, old_pg_version_hash = self._find_copy_source(
                     wide_table_name, etl_date, effective_candidates
                 )
                 if old_meta:
@@ -184,7 +184,10 @@ class WideTableSyncService:
                     )
                 results.append(result)
                 if dual_write and store.name == 'postgresql':
-                    pg_source = self._pg_source_for_duckdb(result, pg_table_name, old_pg_table)
+                    pg_source = self._pg_source_for_duckdb(
+                        result, wide_table_name, pg_table_name, old_pg_table,
+                        old_pg_version_hash, etl_date,
+                    )
 
             _total_elapsed = time.perf_counter() - _total_start
             logger.info(
@@ -244,6 +247,8 @@ class WideTableSyncService:
 
                 version_dir = snapshot.parquet_file_path
                 try:
+                    from .store.pg_partition import ensure_version_dir_for_wide_table
+                    ensure_version_dir_for_wide_table(Path(version_dir).name, wide_table_name)
                     probe = store.probe_parquet(version_dir, etl_date)
                 except Exception as e:
                     logger.warning(f"[duckdb增量诊断] 探测失败: {version_hash[:8]}, {e}")
@@ -272,21 +277,53 @@ class WideTableSyncService:
         return None, None
 
     @staticmethod
-    def _pg_source_for_duckdb(pg_result: Optional[Dict], pg_table_name: str,
-                              old_pg_table: Optional[str]) -> Optional[Dict]:
+    def _pg_source_for_duckdb(pg_result: Optional[Dict], wide_table_name: str,
+                              pg_table_name: str, old_pg_table: Optional[str],
+                              old_pg_version_hash: Optional[str],
+                              etl_date: date) -> Optional[Dict]:
         """both 模式下 DuckDB 可直接拉取的 PG 数据源（无则返回 None，DuckDB 走自身路径）
 
-        - PG 本版本快照 ready（本次新同步或已存在）→ 本版本正式表（按 etl_date 过滤），
-          期望行数 = PG 快照行数；
-        - PG 因"版本无变化且有可复用旧分区"跳过 → 该旧分区（指标集合与本版本一致）。
+        - PG 本版本快照 ready（本次新同步或已存在）→ 本版本当日**物理分区**
+          （直读，不再对母表做 etl_date 过滤）；
+        - PG 因"版本无变化且有可复用旧分区"跳过 → 该旧物理分区
+          （必须来自合法候选版本 + 元数据，且与候选版本/日期精确匹配）。
+        只接受可信宽表/版本/日期派生的规范物理分区；跨表/非候选/非法日期直接放弃复用。
         """
+        from .store.pg_partition import (
+            PgPartitionError,
+            ensure_partition_for_wide_table,
+            partition_name,
+            partition_name_for_version_table,
+            validate_version_hash,
+        )
+
         if not pg_result:
             return None
-        if pg_result.get('status') == 'ready':
-            return {'table': pg_table_name, 'rows': pg_result.get('row_count'), 'kind': 'current_version'}
-        if (pg_result.get('skip_reason') == 'version_unchanged_with_reusable_base'
-                and old_pg_table):
-            return {'table': old_pg_table, 'rows': None, 'kind': 'reusable_base'}
+        try:
+            if pg_result.get('status') == 'ready':
+                partition = partition_name_for_version_table(pg_table_name, etl_date)
+                return {
+                    'table': partition, 'rows': pg_result.get('row_count'),
+                    'kind': 'current_version', 'is_partition': True,
+                }
+            if (pg_result.get('skip_reason') == 'version_unchanged_with_reusable_base'
+                    and old_pg_table and old_pg_version_hash):
+                # 合法旧版本复用：必须精确等于合法候选版本派生的当日分区，不能只看同宽前缀
+                candidate_vh = validate_version_hash(old_pg_version_hash)
+                expected = partition_name(wide_table_name, candidate_vh, etl_date)
+                if old_pg_table != expected:
+                    raise PgPartitionError(
+                        f"旧分区与候选版本不匹配: {old_pg_table!r}，期望 {expected}"
+                    )
+                partition = ensure_partition_for_wide_table(
+                    old_pg_table, wide_table_name, etl_date,
+                )
+                return {
+                    'table': partition, 'rows': None,
+                    'kind': 'reusable_base', 'is_partition': True,
+                }
+        except PgPartitionError as e:
+            logger.warning(f"[双写复用] 放弃从PG直读物理分区: {e}")
         return None
 
     def _sync_date_for_store(
@@ -358,6 +395,7 @@ class WideTableSyncService:
                     row_count, column_count = store.write_from_pg_table(
                         pg_source['table'], pg_table_name, etl_date,
                         expected_rows=pg_source['rows'],
+                        direct_partition=bool(pg_source.get('is_partition')),
                     )
                 elif base_ref and store_delta.has_any_change and store.supports_delta_insert_select:
                     logger.info(
@@ -823,7 +861,7 @@ class WideTableSyncService:
         wide_table_name: str,
         etl_date: date,
         copy_candidates: list,
-    ) -> Tuple[Optional[str], Optional[dict]]:
+    ) -> Tuple[Optional[str], Optional[dict], Optional[str]]:
         """从历史版本中找到第一个有数据的旧表用于 COPY
 
         按 copy_candidates 顺序
@@ -831,7 +869,9 @@ class WideTableSyncService:
         并验证该分区不仅存在而且行数 > 0 才返回。
 
         Returns:
-            (old_pg_partitioned_table_name, old_indicator_metadata) 或 (None, None)
+            (old_pg_partitioned_table_name, old_indicator_metadata, candidate_version_hash)
+            或 (None, None, None)。第三项是分区来源的合法候选版本，供 both 复用
+            精确绑定，禁止仅凭同名前缀接受来源。
         """
 
         from utils.analyze_db_utils import AnalyzeDBPartitionManager
@@ -844,7 +884,7 @@ class WideTableSyncService:
                 f"wide_table={wide_table_name}, etl_date={etl_date}, "
                 f"reason=no_copy_candidates；通常表示首次同步，或该宽表尚无current/history版本"
             )
-            return None, None
+            return None, None, None
 
         logger.info(
             f"[增量诊断] 开始查找可复用旧分区: wide_table={wide_table_name}, "
@@ -903,7 +943,7 @@ class WideTableSyncService:
                 f"version={version_hash[:8]}, table={pg_partition}, "
                 f"row_count={row_count}, indicators={len(metadata)}"
             )
-            return pg_partition, metadata
+            return pg_partition, metadata, version_hash
 
         rejected_summary = "; ".join(
             f"{reason}={len(tables)}"
@@ -917,7 +957,7 @@ class WideTableSyncService:
             f"reason=no_usable_old_partition, checked={len(copy_candidates)}；"
             f"{rejected_summary or '未记录到明确淘汰原因，请检查候选数据结构'}"
         )
-        return None, None
+        return None, None, None
 
     @staticmethod
     def _metadata_for_codes(indicator_metadata: dict, indicator_codes: list) -> dict:

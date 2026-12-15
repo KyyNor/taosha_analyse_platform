@@ -52,15 +52,31 @@ def _reconcile_pair(pg_snapshot, duck_snapshot) -> dict:
     """
     from services.fraudhunter.wide_table_service.store.query_router import get_query_session
     from services.fraudhunter.wide_table_service.store.checksum import build_checksum_sql
+    from services.fraudhunter.wide_table_service.store.pg_partition import (
+        resolve_physical_partition,
+        pg_source_relation,
+        ensure_version_dir_within_storage,
+    )
 
-    date_str = pg_snapshot.etl_date.strftime('%Y-%m-%d')
+    etl_date = pg_snapshot.etl_date
+    date_str = etl_date.strftime('%Y-%m-%d')
+    if not duck_snapshot.parquet_file_path:
+        raise ValueError(f"duckdb 快照缺少 parquet_file_path: {duck_snapshot}")
+    # duckdb 快照目录必须属于同一宽表且在 storage_path 边界内，避免对账误读
+    storage_root = settings.fraudhunter_wide_table_duckdb_storage_path
+    duck_version_dir = ensure_version_dir_within_storage(
+        duck_snapshot.parquet_file_path, storage_root, pg_snapshot.wide_table_name,
+    )
     parquet_glob = (
-        f"{duck_snapshot.parquet_file_path}/etl_date={date_str}/*.parquet"
+        f"{duck_version_dir}/etl_date={date_str}/*.parquet"
     )
     parquet_relation = f"read_parquet('{parquet_glob}', hive_partitioning=false)"
-    pg_relation = (
-        f"(SELECT * EXCLUDE (created_at) FROM pg_rt.public.{pg_snapshot.parquet_file_path} "
-        f"WHERE etl_date = DATE '{date_str}')"
+
+    # 与互转/同步同源：按快照实际版本定位当日规范物理分区，直读分区（不再对母表过滤）。
+    # staging/delta/实时表由 resolve_physical_partition 拒绝，避免误对账。
+    pg_partition = resolve_physical_partition(pg_snapshot, etl_date)
+    pg_relation = pg_source_relation(
+        pg_partition, etl_date, alias='pg_rt', direct_partition=True,
     )
 
     with get_query_session(attach_pg=True) as session:

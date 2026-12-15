@@ -74,6 +74,7 @@ def _load_duckdb_store(monkeypatch, storage_path="/tmp/test_wide_tables_parquet"
 
     _exec("base.py", "services.fraudhunter.wide_table_service.store.base")
     _exec("pg_store.py", "services.fraudhunter.wide_table_service.store.pg_store")
+    _exec("pg_partition.py", "services.fraudhunter.wide_table_service.store.pg_partition")
     duckdb_module = _exec(
         "duckdb_parquet_store.py",
         "services.fraudhunter.wide_table_service.store.duckdb_parquet_store",
@@ -107,6 +108,28 @@ class TestNamingAndPaths:
         assert ref.startswith("/")
         assert "nested/cust_wide_table_abcd1234" in ref
         assert "etl_date=" not in ref  # 快照引用到版本目录，查询时按日期拼 glob
+
+
+class TestProbeParquet:
+    def test_probe_rejects_version_dir_outside_storage(self, monkeypatch, tmp_path):
+        module, _ = _load_duckdb_store(monkeypatch, storage_path=str(tmp_path / "root"))
+        store = module.DuckdbParquetStore()
+
+        result = store.probe_parquet(
+            str(tmp_path / "outside" / "dep_acct_wide_table_1a2b3c4d"), ETL)
+
+        assert result['exists'] is False
+        assert "越界" in result['error']
+
+    def test_probe_missing_date_dir_inside_storage(self, monkeypatch, tmp_path):
+        module, _ = _load_duckdb_store(monkeypatch, storage_path=str(tmp_path / "root"))
+        store = module.DuckdbParquetStore()
+
+        result = store.probe_parquet(
+            str(tmp_path / "root" / "dep_acct_wide_table_1a2b3c4d"), ETL)
+
+        assert result['exists'] is False
+        assert result['error'] is None
 
 
 class TestEnsureTable:

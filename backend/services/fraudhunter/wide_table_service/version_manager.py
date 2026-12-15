@@ -32,6 +32,40 @@ HASH_FULL_LENGTH = 64
 HASH_SHORT_LENGTH = 8
 
 
+def count_ready_dates(
+    db: Session,
+    version_hash: str,
+    storage_backend: Optional[str] = None,
+    wide_table_name: Optional[str] = None,
+) -> int:
+    """统计版本在指定（默认首选读）后端下 ready 的不同 ETL 日期数。
+
+    Issue #22 / owner 决策：晋升阈值与版本详情只统计首选 read_backend 的
+    distinct etl_date；备用后端单独就绪的日期不计入。
+    同时按 ``wide_table_name`` 隔离：快照表历史上出现过跨表复用同一 version_hash
+    的脏数据，不能把其他宽表的日期算进来。
+    """
+    if not version_hash:
+        return 0
+    if not storage_backend:
+        # 明确导入失败即报错；不做静默回退 postgresql
+        from .store.query_router import preferred_snapshot_backend
+
+        backend = preferred_snapshot_backend()
+    else:
+        backend = storage_backend
+    filters = [
+        FraudHunterWideTableSnapshot.version_hash == version_hash,
+        FraudHunterWideTableSnapshot.status == 'ready',
+        FraudHunterWideTableSnapshot.storage_backend == backend,
+    ]
+    if wide_table_name:
+        filters.append(FraudHunterWideTableSnapshot.wide_table_name == wide_table_name)
+    return db.query(
+        func.count(func.distinct(FraudHunterWideTableSnapshot.etl_date))
+    ).filter(and_(*filters)).scalar() or 0
+
+
 class WideTableVersionManager:
     """宽表版本管理器
 
@@ -446,16 +480,39 @@ class WideTableVersionManager:
             logger.debug(f"{wide_table_name} 没有target版本，无需切换")
             return None
 
-        target_count = self._count_snapshots(target_version.version_hash)
-        current_count = self._count_snapshots(current_version.version_hash) if current_version else 0
+        target_count = self._count_snapshots(
+            target_version.version_hash, wide_table_name=target_version.wide_table_name,
+        )
+        current_count = 0
+        if current_version:
+            current_count = self._count_snapshots(
+                current_version.version_hash,
+                wide_table_name=current_version.wide_table_name,
+            )
 
-        # 计算切换阈值
+        # 目标零天绝不晋升：否则 current 也是 0 天时 threshold=0，会清掉旧 current 表
+        if target_count <= 0:
+            logger.info(
+                f"{wide_table_name} 未满足切换条件: target就绪日期=0，"
+                f"禁止零天晋升（current就绪日期={current_count}）"
+            )
+            return None
+
+        # 计算切换阈值（保留既有非零规则）
         threshold = current_count * promote_threshold if current_version else 1
+        if current_version and current_count == 0:
+            # owner 决策：current 存在但首选库 0 天时，按现有规则阈值退化为 0；
+            # target>0 允许晋升并清理旧版本数据（target=0 已在上面禁止）。
+            logger.warning(
+                f"[版本晋升] {wide_table_name}: current就绪日期=0, "
+                f"target就绪日期={target_count}，比例阈值退化为 0；"
+                f"按 owner 规则允许晋升并清理旧版本数据"
+            )
 
         if target_count < threshold and target_count < 30:
             logger.info(
                 f"{wide_table_name} 未满足切换条件: "
-                f"target快照={target_count}, current快照={current_count}, "
+                f"target就绪日期={target_count}, current就绪日期={current_count}, "
                 f"需要>={threshold:.0f}"
             )
             return None
@@ -463,21 +520,37 @@ class WideTableVersionManager:
         logger.info(
             f"开始版本切换: {wide_table_name}, "
             f"target({target_version.version_hash[:HASH_SHORT_LENGTH]}) -> current, "
-            f"快照数量: {target_count}/{current_count}"
+            f"就绪日期数: {target_count}/{current_count}"
         )
 
         return self.promote_target_to_current(target_version, cleanup_history=True)
 
-    def _count_snapshots(self, version_hash: str) -> int:
-        """统计指定版本的ready快照数量"""
-        if not version_hash:
-            return 0
-        return self.db.query(func.count(FraudHunterWideTableSnapshot.id)).filter(
-            and_(
-                FraudHunterWideTableSnapshot.version_hash == version_hash,
-                FraudHunterWideTableSnapshot.status == 'ready'
-            )
-        ).scalar() or 0
+    def get_ready_date_count(
+        self,
+        version_hash: str,
+        storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
+    ) -> int:
+        """统计指定版本在**首选读后端**下 ready 的不同 ETL 日期数。
+
+        Issue #22：双写/互转会让同一版本同一天存在 PG + DuckDB 两条快照，
+        版本晋升与详情必须按“天”而不是“行”统计，否则会被双写放大；
+        备用库单独就绪的日期不计入（owner 决策）；按宽表隔离防跨表同 hash 串数。
+        """
+        return count_ready_dates(
+            self.db, version_hash, storage_backend, wide_table_name,
+        )
+
+    def _count_snapshots(
+        self,
+        version_hash: str,
+        storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
+    ) -> int:
+        """兼容旧调用名：返回首选读后端的 ready 不同日期数。"""
+        return self.get_ready_date_count(
+            version_hash, storage_backend, wide_table_name,
+        )
 
     def cleanup_history_version(
         self,
@@ -538,12 +611,22 @@ class WideTableVersionManager:
     def get_snapshot_count(
         self,
         version_hash: str,
-        status: str = 'ready'
+        status: str = 'ready',
+        storage_backend: Optional[str] = None,
+        wide_table_name: Optional[str] = None,
     ) -> int:
-        """获取指定版本的快照数量"""
-        return self.db.query(func.count(FraudHunterWideTableSnapshot.id)).filter(
-            and_(
-                FraudHunterWideTableSnapshot.version_hash == version_hash,
-                FraudHunterWideTableSnapshot.status == status
-            )
-        ).scalar() or 0
+        """获取指定版本在首选读后端下 ready 的不同日期数。
+
+        保留 ``status`` 参数仅为兼容旧调用；当前只支持 ready 口径，
+        非 ready 统计请直接查询快照表（避免与晋升口径混淆）。
+        """
+        if status != 'ready':
+            return self.db.query(func.count(FraudHunterWideTableSnapshot.id)).filter(
+                and_(
+                    FraudHunterWideTableSnapshot.version_hash == version_hash,
+                    FraudHunterWideTableSnapshot.status == status,
+                )
+            ).scalar() or 0
+        return self.get_ready_date_count(
+            version_hash, storage_backend, wide_table_name,
+        )

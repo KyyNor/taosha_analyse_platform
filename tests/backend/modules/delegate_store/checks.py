@@ -62,8 +62,10 @@ class FakeStore:
         self._maybe_raise('land')
         return 1234
 
-    def pull_pg_partition_to_parquet(self, pg_table, etl_date, dest_dir, expected_rows=None):
-        self.calls.append(('pull_pg_partition_to_parquet', pg_table, etl_date, str(dest_dir), expected_rows))
+    def pull_pg_partition_to_parquet(self, pg_table, etl_date, dest_dir, expected_rows=None,
+                                     direct_partition=False):
+        self.calls.append(('pull_pg_partition_to_parquet', pg_table, etl_date,
+                           str(dest_dir), expected_rows, direct_partition))
         self._maybe_raise('partition')
         return (expected_rows or 7, 9, 555)
 
@@ -123,7 +125,20 @@ def check_ops_pull_staging_and_partition(tmp):
     res = ops.pull('wt_1a2b3c4d_20261009', 'partition', 'wt_1a2b3c4d', ETL, 120)
     assert res['rows'] == 120 and res['column_count'] == 9 and res['size_bytes'] == 555, res
     assert store.calls[1] == ('pull_pg_partition_to_parquet', 'wt_1a2b3c4d_20261009', ETL,
-                              str(vdir / 'etl_date=2026-10-09'), 120), store.calls
+                              str(vdir / 'etl_date=2026-10-09'), 120, True), store.calls
+
+
+def check_ops_rejects_cross_table_partition(tmp):
+    """内部接口只接受同一宽表下的版本分区（允许旧版本，拒绝跨表）"""
+    ops, store = _ops(tmp)
+    _expect_ops_error('INVALID_ARGUMENT', lambda: ops.pull(
+        'cust_wide_table_1a2b3c4d_20261009', 'partition',
+        'dep_acct_wide_table_5e6f7a8b', ETL, 1))
+    assert store.calls == [], store.calls
+    # 同宽表旧版本允许复用
+    res = ops.pull('dep_acct_wide_table_1a2b3c4d_20261009', 'partition',
+                   'dep_acct_wide_table_5e6f7a8b', ETL, 1)
+    assert res['rows'] == 1, res
 
 
 def check_ops_translates_store_errors(tmp):
@@ -231,7 +246,7 @@ URL = "/api/taosha/v1/fraudhunter/internal/wide-table-store/parquet"
 def check_routes_token_guard(tmp):
     ops, _ = _ops(tmp)
     client = _client(ops)
-    body = {'version_dir_name': 'wt_x', 'etl_date': '2026-10-09'}
+    body = {'version_dir_name': 'wt_1a2b3c4d', 'etl_date': '2026-10-09'}
     old = settings.fraudhunter_internal_api_token
     try:
         settings.fraudhunter_internal_api_token = ''
@@ -637,7 +652,7 @@ def check_both_full_spark_once(tmp):
     result, pg, engine = _delegate_sync(_full_target_setup, server, offline_store='both')
     assert result['synced'] == 1, result
     assert len(_spark_pivots(pg)) == 1, f"both 模式 Spark PIVOT 应只执行一次: {len(_spark_pivots(pg))}"
-    assert server.calls == [('pull', 'dep_acct_wide_table_5e6f7a8b', 'partition',
+    assert server.calls == [('pull', 'dep_acct_wide_table_5e6f7a8b_20261009', 'partition',
                              'dep_acct_wide_table_5e6f7a8b', ETL, 3)], server.calls
     snaps = _all_snapshots(engine)
     assert [(x['storage_backend'], x['status'], x['row_count']) for x in snaps] == [
@@ -707,7 +722,7 @@ def check_both_existing_pg_snapshot_reused(tmp):
 
     result, pg, engine = _delegate_sync(setup, server, offline_store='both')
     assert not _spark_pivots(pg)
-    assert server.calls == [('pull', 'dep_acct_wide_table_5e6f7a8b', 'partition',
+    assert server.calls == [('pull', 'dep_acct_wide_table_5e6f7a8b_20261009', 'partition',
                              'dep_acct_wide_table_5e6f7a8b', ETL, 321)], server.calls
 
 

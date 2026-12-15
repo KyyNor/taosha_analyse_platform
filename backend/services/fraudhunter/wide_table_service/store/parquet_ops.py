@@ -123,6 +123,13 @@ class ParquetOpsService:
     # 动作
     # ------------------------------------------------------------------
     def probe(self, version_dir_name: str, etl_date: date) -> dict:
+        # 版本目录必须是 {wide_table}_{version_hash}，且路径在 storage_path 下
+        from .pg_partition import PgPartitionError, split_version_table_name
+
+        try:
+            split_version_table_name(version_dir_name)
+        except PgPartitionError as e:
+            raise ParquetOpsError('INVALID_ARGUMENT', str(e)) from e
         version_dir = self._version_dir(version_dir_name)
         result = self.store.probe_parquet(str(version_dir), etl_date)
         result['version_dir'] = str(version_dir)
@@ -135,6 +142,20 @@ class ParquetOpsService:
             raise ParquetOpsError('INVALID_ARGUMENT', f"source_kind 非法: {source_kind!r}（staging/partition）")
         if expected_rows is not None and expected_rows < 0:
             raise ParquetOpsError('INVALID_ARGUMENT', f"expected_rows 非法: {expected_rows}")
+        if source_kind == 'partition':
+            # 正式表迁移一律直读当日规范物理分区；必须是同一宽表下的版本分区
+            # （允许旧版本复用），拒绝跨表、staging/delta 与错误日期。
+            from .pg_partition import (
+                PgPartitionError,
+                ensure_partition_for_wide_table,
+                split_version_table_name,
+            )
+
+            try:
+                dest_wide, _dest_vh = split_version_table_name(version_dir_name)
+                ensure_partition_for_wide_table(source_pg_table, dest_wide, etl_date)
+            except PgPartitionError as e:
+                raise ParquetOpsError('INVALID_ARGUMENT', str(e)) from e
         version_dir = self._version_dir(version_dir_name)
         final_dir = self._date_dir(version_dir, etl_date)
 
@@ -147,7 +168,8 @@ class ParquetOpsService:
                     rows, column_count = expected_rows, None
                 else:
                     rows, column_count, size_bytes = self.store.pull_pg_partition_to_parquet(
-                        source_pg_table, etl_date, final_dir, expected_rows=expected_rows,
+                        source_pg_table, etl_date, final_dir,
+                        expected_rows=expected_rows, direct_partition=True,
                     )
             except Exception as e:
                 translated = self._translate(e)

@@ -28,6 +28,7 @@ from utils.analyze_db_utils import AnalyzeDBPartitionManager
 from utils.config import settings
 from utils.logger import logger
 from .base import WideTableStore
+from .pg_partition import pg_source_relation, pg_source_select
 from .pg_store import PgWideTableStore
 
 # Parquet 内单文件命名（多文件原生扫描，不做单文件合并）
@@ -103,6 +104,11 @@ class DuckdbParquetStore(WideTableStore):
     def version_dir(self, table_name: str) -> Path:
         """版本目录: {storage_path}/{wide_table_name}_{version_hash[:8]}"""
         return self._storage_path / table_name
+
+    @property
+    def storage_path(self) -> Path:
+        """Parquet 根目录（调用方做路径边界校验用）"""
+        return self._storage_path
 
     def date_dir(self, table_name: str, etl_date: date) -> Path:
         """日期目录: {version_dir}/etl_date=YYYY-MM-DD"""
@@ -187,15 +193,23 @@ class DuckdbParquetStore(WideTableStore):
         table_name: str,
         etl_date: date,
         expected_rows: int | None = None,
+        direct_partition: bool = False,
     ) -> Tuple[int, int]:
-        """both 模式复用 PG 数据：PG 表按 etl_date 过滤 → 本版本 Parquet 目录（不跑 Spark）
+        """both 模式复用 PG 数据：PG 表 → 本版本 Parquet 目录（不跑 Spark）
 
+        默认对母表按 etl_date 过滤；``direct_partition=True`` 时直读当日物理分区。
         对账即 PG 与 Parquet 的行数 + 内容校验和比对（相当于每次同步内置一次双写对账）；
         expected_rows 给定时额外断言 PG 行数 == 期望行数（PG 快照记录的行数）。
-
-        Returns:
-            (row_count, column_count)
         """
+        if direct_partition:
+            # both 直读：源分区必须与目标版本同宽表（允许旧版本复用），拒绝跨表误读
+            from .pg_partition import (
+                ensure_partition_for_wide_table,
+                split_version_table_name,
+            )
+
+            target_wide, _target_vh = split_version_table_name(table_name)
+            ensure_partition_for_wide_table(pg_table, target_wide, etl_date)
         if self._is_delegate():
             res = self._delegate().pull(
                 source_pg_table=pg_table, source_kind='partition',
@@ -205,7 +219,8 @@ class DuckdbParquetStore(WideTableStore):
             return int(res['rows']), int(res['column_count'] or 0)
 
         rows, column_count, _size = self.pull_pg_partition_to_parquet(
-            pg_table, etl_date, self.date_dir(table_name, etl_date), expected_rows=expected_rows,
+            pg_table, etl_date, self.date_dir(table_name, etl_date),
+            expected_rows=expected_rows, direct_partition=direct_partition,
         )
         return int(rows), int(column_count)
 
@@ -378,6 +393,14 @@ class DuckdbParquetStore(WideTableStore):
 
         date_dir = Path(version_dir) / f"etl_date={etl_date.strftime('%Y-%m-%d')}"
         result = {'exists': False, 'rows': 0, 'error': None, 'version_dir': str(version_dir)}
+        # 版本目录必须直接位于 storage_path 下（跨环境挂载仍保持同一 config 路径）
+        storage_root = self._storage_path.resolve()
+        resolved_version_dir = Path(version_dir).resolve()
+        if resolved_version_dir.parent != storage_root:
+            result['error'] = (
+                f"版本目录越界: {version_dir}（storage_path={storage_root}）"
+            )
+            return result
         if not any(date_dir.glob("*.parquet")):
             return result
         result['exists'] = True
@@ -525,7 +548,12 @@ class DuckdbParquetStore(WideTableStore):
         )
 
     def _reconcile_relations(self, conn, staging_relation: str, parquet_relation: str,
-                             spark_rows: int | None) -> None:
+                             spark_rows: int | None):
+        """对账并返回 (源行数, parquet行数, parquet列名)。
+
+        行数直接复用 checksum SQL 的 ``count(*)``，不再额外执行一次 count 扫描
+        （Issue #22 关联整理：直读物理分区时保留行数 + 内容校验，去掉重复扫描）。
+        """
         parquet_cols = [
             row[0] for row in conn.execute(
                 f"DESCRIBE SELECT * FROM {parquet_relation}"
@@ -546,6 +574,7 @@ class DuckdbParquetStore(WideTableStore):
             parquet_cols, staging_cols, parquet_n, parquet_hash,
             staging_n, staging_hash, spark_rows,
         )
+        return int(staging_n), int(parquet_n), parquet_cols
 
     @staticmethod
     def _assert_reconcile(parquet_cols, staging_cols, parquet_n, parquet_hash,
@@ -581,8 +610,11 @@ class DuckdbParquetStore(WideTableStore):
     # 执行经网关分段写协议，对账断言与 local 完全共用
     # ------------------------------------------------------------------
     def _remote_reconcile(self, staging_relation: str, parquet_relation: str,
-                          tmp_dir: Path, spark_rows: int | None) -> None:
-        """DESCRIBE → checksum → 断言（对账 SQL 分两段经网关执行）"""
+                          tmp_dir: Path, spark_rows: int | None):
+        """DESCRIBE → checksum → 断言（对账 SQL 分两段经网关执行）
+
+        返回 (源行数, parquet行数, parquet列名)；行数复用 checksum 的 count(*)。
+        """
         rs = self._remote()
         res = rs.remote_write_sqls(
             [
@@ -606,6 +638,7 @@ class DuckdbParquetStore(WideTableStore):
             parquet_cols, staging_cols, parquet_n, parquet_hash,
             staging_n, staging_hash, spark_rows,
         )
+        return int(staging_n), int(parquet_n), parquet_cols
 
     def _remote_failure_dispatch(self, tmp_dir: Path, exc: Exception) -> None:
         """remote 写路径失败语义（Issue #6）：
@@ -715,6 +748,7 @@ class DuckdbParquetStore(WideTableStore):
         etl_date: date,
         dest_dir: Path,
         expected_rows: int | None = None,
+        direct_partition: bool = False,
     ) -> Tuple[int, int, int]:
         """PG 正式宽表指定日期分区 → Parquet 目录（pg2duckdb 核心）
 
@@ -723,44 +757,41 @@ class DuckdbParquetStore(WideTableStore):
         Args:
             expected_rows: 期望行数（如 both 模式下 PG 刚写入的行数）；
                 给定时对账额外断言 PG 分区行数 == 期望行数
+            direct_partition: True 时 pg_table 必须是当日规范物理分区，直接全表 COPY
+                （both 直读路径），不再带 etl_date 过滤
 
         Returns:
             (row_count, column_count, file_size_bytes)
         """
-        date_str = etl_date.strftime('%Y-%m-%d')
         alias = self._pg_alias()
-        source_relation = (
-            f"(SELECT * EXCLUDE (created_at) FROM {alias}.public.{pg_table} "
-            f"WHERE etl_date = DATE '{date_str}')"
+        source_relation = pg_source_relation(
+            pg_table, etl_date, alias=alias, direct_partition=direct_partition,
         )
 
         if self._duck_compute_mode() == 'remote':
             return self._pull_pg_partition_remote(
-                pg_table, etl_date, dest_dir, alias, source_relation, expected_rows,
+                pg_table, etl_date, dest_dir, alias, source_relation,
+                expected_rows, direct_partition=direct_partition,
             )
 
         tmp_dir = self._prepare_tmp_dir(dest_dir)
 
         conn = self._attach_pg()
         try:
-            conn.execute(self._build_partition_copy_sql(pg_table, etl_date, tmp_dir))
+            conn.execute(self._build_partition_copy_sql(
+                pg_table, etl_date, tmp_dir, alias=alias,
+                direct_partition=direct_partition,
+            ))
 
             # 对账：PG分区行数+内容 vs parquet行数+内容（同一DuckDB会话内完成）
-            source_rows = conn.execute(
-                f"SELECT count(*) FROM {source_relation}"
-            ).fetchone()[0]
-            self._reconcile_relations(
+            # 行数与列名直接复用 checksum/DESCRIBE 结果，避免重复扫描
+            source_rows, _parquet_rows, parquet_cols = self._reconcile_relations(
                 conn, source_relation, self._parquet_relation(tmp_dir),
-                source_rows if expected_rows is None else expected_rows,
+                None if expected_rows is None else int(expected_rows),
             )
-            parquet_cols = [
-                row[0] for row in conn.execute(
-                    f"DESCRIBE SELECT * FROM {self._parquet_relation(tmp_dir)}"
-                ).fetchall()
-            ]
         finally:
             try:
-                conn.execute("DETACH pg_src")
+                conn.execute(f"DETACH {alias}")
             except Exception:
                 pass
             conn.close()
@@ -771,7 +802,8 @@ class DuckdbParquetStore(WideTableStore):
 
     def _pull_pg_partition_remote(self, pg_table: str, etl_date: date, dest_dir: Path,
                                   alias: str, source_relation: str,
-                                  expected_rows: int | None = None) -> Tuple[int, int, int]:
+                                  expected_rows: int | None = None,
+                                  direct_partition: bool = False) -> Tuple[int, int, int]:
         """pg2duckdb 互转 remote：COPY + 双侧对账 + 原子落盘（容器内完成）
 
         Returns:
@@ -780,26 +812,21 @@ class DuckdbParquetStore(WideTableStore):
         rs = self._remote()
         tmp_dir = dest_dir.with_name(dest_dir.name + '.tmp')
         try:
-            copy_sql = self._build_partition_copy_sql(pg_table, etl_date, tmp_dir, alias=alias)
-            res = rs.remote_write_sqls(
-                [copy_sql, f"SELECT count(*) FROM {source_relation}"],
-                tmp_dir.as_posix(), land=False,
+            copy_sql = self._build_partition_copy_sql(
+                pg_table, etl_date, tmp_dir, alias=alias,
+                direct_partition=direct_partition,
             )
-            source_rows = int(res['results'][1]['rows'][0][0])
-            self._remote_reconcile(
+            # 仅 COPY：源行数复用随后 checksum 的 count(*)，去掉额外 count 扫描
+            rs.remote_write_sqls([copy_sql], tmp_dir.as_posix(), land=False)
+            source_rows, _parquet_rows, parquet_cols = self._remote_reconcile(
                 source_relation, self._parquet_relation(tmp_dir), tmp_dir,
-                source_rows if expected_rows is None else expected_rows,
+                None if expected_rows is None else int(expected_rows),
             )
-            describe = rs.remote_write_sqls(
-                [f"DESCRIBE SELECT * FROM {self._parquet_relation(tmp_dir)}"],
-                tmp_dir.as_posix(), prepare=False, land=False,
-            )
-            parquet_cols = [r[0] for r in describe['results'][0]['rows']]
             land = rs.remote_write_land(tmp_dir.as_posix(), dest_dir.as_posix())
         except Exception as e:
             self._remote_failure_dispatch(tmp_dir, e)
             raise
-        return (source_rows, len(parquet_cols), int(land.get('size_bytes', 0)))
+        return (int(source_rows), len(parquet_cols), int(land.get('size_bytes', 0)))
 
     def push_parquet_to_pg(
         self,
@@ -850,13 +877,14 @@ class DuckdbParquetStore(WideTableStore):
                 f"SELECT * FROM {parquet_relation}"
             )
 
-            # 对账：写入后 PG 分区 vs parquet
+            # 对账：写入后 PG 分区 vs parquet；行数直接复用 checksum 的 count(*)
             pg_relation = (
                 f"(SELECT * EXCLUDE (created_at) FROM pg_rw.public.{pg_table} "
                 f"WHERE etl_date = DATE '{date_str}')"
             )
-            self._reconcile_relations(conn, pg_relation, parquet_relation, None)
-            row_count = conn.execute(f"SELECT count(*) FROM {pg_relation}").fetchone()[0]
+            row_count, _parquet_rows, _cols = self._reconcile_relations(
+                conn, pg_relation, parquet_relation, None,
+            )
         finally:
             try:
                 conn.execute("DETACH pg_rw")
@@ -867,11 +895,18 @@ class DuckdbParquetStore(WideTableStore):
         return int(row_count)
 
     def _build_partition_copy_sql(self, pg_table: str, etl_date: date, tmp_dir: Path,
-                                  alias: str = 'pg_src') -> str:
-        """PG 正式表按日期过滤 COPY → Parquet（分区裁剪下推到PG）"""
+                                  alias: str = 'pg_src',
+                                  direct_partition: bool = False) -> str:
+        """PG 正式表 COPY → Parquet
+
+        - 默认按 etl_date 过滤（母表/非分区源，分区裁剪下推到PG）；
+        - direct_partition=True 时直接读当日物理分区，不再带日期过滤。
+        """
         target = (tmp_dir / "part-00000.parquet").as_posix()
+        select_sql = pg_source_select(
+            pg_table, etl_date, alias=alias, direct_partition=direct_partition,
+        )
         return (
-            f"COPY (SELECT * EXCLUDE (created_at) FROM {alias}.public.{pg_table} "
-            f"WHERE etl_date = DATE '{etl_date.strftime('%Y-%m-%d')}') "
+            f"COPY ({select_sql}) "
             f"TO '{target}' (FORMAT PARQUET, COMPRESSION {self._compression})"
         )

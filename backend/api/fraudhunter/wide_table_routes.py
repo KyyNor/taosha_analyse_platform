@@ -8,6 +8,10 @@ from sqlalchemy import and_, func, distinct
 from datetime import datetime, timedelta
 from typing import List, Optional
 from services.fraudhunter.wide_table_service.version_manager import WideTableVersionManager
+from services.fraudhunter.snapshot_selection import dedupe_snapshots
+from services.fraudhunter.wide_table_service.store.query_router import (
+    preferred_snapshot_backend,
+)
 from models.db_base import get_db
 from utils.config import settings
 from schemas.fraudhunter.wide_table import (
@@ -222,11 +226,10 @@ async def get_version(
         ))
         indicator_dict[str(meta.get('indicator_task_id'))] = str(meta.get('version', 1))
 
-    # 查询快照数量
-    snapshot_count = db.query(func.count(FraudHunterWideTableSnapshot.id)).filter(
-        FraudHunterWideTableSnapshot.version_hash == version_hash,
-        FraudHunterWideTableSnapshot.status == 'ready'
-    ).scalar() or 0
+    # 查询快照数量（Issue #22：只统计首选 read_backend 的 ready 不同日期，按宽表隔离）
+    snapshot_count = WideTableVersionManager(db).get_ready_date_count(
+        version_hash, wide_table_name=version.wide_table_name,
+    )
 
     # 查询已完成执行的ETL日期列表
     # 根据indicator_metadata中的indicator_task_id找到所有相关的运行进度
@@ -419,8 +422,8 @@ async def list_snapshots(
     wide_table_name: str = None,
     etl_date: str = None,
     status: str = None,
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0, description="跳过记录数"),
+    limit: int = Query(100, ge=1, description="返回记录数"),
     db: Session = Depends(get_db)
 ):
     """查询宽表快照列表
@@ -450,11 +453,20 @@ async def list_snapshots(
     if status:
         query = query.filter(FraudHunterWideTableSnapshot.status == status)
 
+    # Issue #22：先按 (宽表, 版本, 日期) 去重，再做 skip/limit；
+    # 同一业务键优先首选 read_backend，缺失时稳定回退最新一条。
     snapshots = query.order_by(
-        FraudHunterWideTableSnapshot.created_at.desc()
-    ).offset(skip).limit(limit).all()
+        FraudHunterWideTableSnapshot.etl_date.desc(),
+        FraudHunterWideTableSnapshot.generation_time.desc(),
+        FraudHunterWideTableSnapshot.id.desc(),
+    ).all()
 
-    return snapshots
+    deduped = dedupe_snapshots(snapshots, preferred_snapshot_backend())
+    page = deduped[skip:skip + limit]
+    for snapshot, backends in page:
+        # 响应模型读取该动态属性；标签本身不追加存储信息（owner 决策）
+        snapshot.available_backends = backends
+    return [snapshot for snapshot, _backends in page]
 
 @router.post(
     "/transfer",
