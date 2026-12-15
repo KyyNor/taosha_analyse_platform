@@ -17,9 +17,10 @@ class PermissionRepository:
         self.db = db
     
     # SystemEntity 相关方法
-    def get_entity_by_id(self, entity_id: str) -> Optional[SystemEntity]:
+    def get_entity_by_id(self, entity_id: str, *, for_update: bool = False) -> Optional[SystemEntity]:
         """根据ID获取实体"""
-        return self.db.query(SystemEntity).filter(SystemEntity.id == entity_id).first()
+        query = self.db.query(SystemEntity).filter(SystemEntity.id == entity_id)
+        return (query.with_for_update() if for_update else query).first()
     
     def get_entity_by_code_and_type(self, code: str, entity_type: EntityType) -> Optional[SystemEntity]:
         """根据编码和类型获取实体"""
@@ -62,6 +63,11 @@ class PermissionRepository:
     def get_page_by_id(self, page_id: str) -> Optional[SystemPage]:
         """根据ID获取页面"""
         return self.db.query(SystemPage).filter(SystemPage.id == page_id).first()
+
+    def get_active_page_by_id(self, page_id: str) -> Optional[SystemPage]:
+        """根据ID获取白名单内的页面"""
+        page = self.get_page_by_id(page_id)
+        return page if page and page.path in load_page_path_whitelist() else None
     
     def get_page_by_path(self, path: str) -> Optional[SystemPage]:
         """根据路径获取页面"""
@@ -129,6 +135,17 @@ class PermissionRepository:
         self.db.add(permission)
         self.db.flush()
         return permission
+
+    def get_permission(self, entity_id: str, page_id: str, *, for_update: bool = False) -> Optional[SystemPermission]:
+        query = self.db.query(SystemPermission).filter_by(entity_id=entity_id, page_id=page_id)
+        return (query.with_for_update() if for_update else query).first()
+
+    def delete_active_entity_permissions(self, entity_id: str, active_page_ids: Set[str]) -> None:
+        """仅删除当前白名单内的实体授权"""
+        self.db.query(SystemPermission).filter(
+            SystemPermission.entity_id == entity_id,
+            SystemPermission.page_id.in_(active_page_ids),
+        ).delete()
     
     def delete_permissions_by_entity_id(self, entity_id: str) -> int:
         """删除实体的所有权限"""
@@ -139,9 +156,7 @@ class PermissionRepository:
     
     def delete_permission(self, entity_id: str, page_id: str) -> bool:
         """删除特定权限"""
-        permission = self.db.query(SystemPermission).filter(
-            and_(SystemPermission.entity_id == entity_id, SystemPermission.page_id == page_id)
-        ).first()
+        permission = self.get_permission(entity_id, page_id, for_update=True)
         if permission:
             self.db.delete(permission)
             self.db.flush()

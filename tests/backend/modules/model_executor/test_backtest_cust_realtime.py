@@ -13,13 +13,9 @@ tests/backend/modules/model_executor/test_backtest_cust_realtime.py
     ✅ 本地复本镜像(与生产代码逐行对齐)
 
 为何用本地复本而非标准 import：
-    一旦 import services.* (含 model_executor)，便会触发
-    backend/services/__init__.py 的热切导入链 → 加载
-    query_engine.duckdb_service → utils.config 读 config.yaml
-    (本环境 gitignore 不存在) + utils.logger 模块级初始化 +
-    DuckDBService(QueryEngineService, LoggerMixin) metaclass 冲突，
-    导致无法 import。此问题会在后端部署完整环境(config.yaml 就绪)后
-    自然消解，届时可将下方两个函数替换为：
+    历史原因（原 services/__init__.py 热切导入链依赖外部 config.yaml 及模块级
+    logger 初始化）导致单测隔离采用纯函数镜像复本，避免耦合运行期配置。
+    如需直接验证生产代码，可在测试隔离配置就绪后替换为：
         from services.fraudhunter.model_service.model_executor import ModelExecutor
     并改用 ModelExecutor._build_cust_realtime_join_clause / _uses_cust_realtime_indicator。
     维护者每次改动生产代码这两处纯函数时，须同步更新本复本，保持逐行一致。

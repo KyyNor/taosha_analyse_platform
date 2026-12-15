@@ -77,12 +77,13 @@ class PermissionAssignmentService:
             Set[str]: 页面ID集合
         """
         try:
+            active_page_ids = {page.id for page in self.repo.get_all_pages()}
             permissions = self.repo.get_permissions_by_entity_id(entity_id)
-            return {permission.page_id for permission in permissions}
+            return {permission.page_id for permission in permissions if permission.page_id in active_page_ids}
             
         except Exception as e:
             logger.error(f"获取实体权限ID失败: {e}")
-            return set()
+            raise
     
     def add_page_to_entity(self, entity_id: str, page_id: str) -> bool:
         """
@@ -96,9 +97,12 @@ class PermissionAssignmentService:
             bool: 是否添加成功
         """
         try:
-            # 检查权限是否已存在
-            existing_permissions = self.get_entity_permission_ids(entity_id)
-            if page_id in existing_permissions:
+            if not self.repo.get_entity_by_id(entity_id, for_update=True):
+                return False
+            if not self.repo.get_active_page_by_id(page_id):
+                return False
+
+            if self.repo.get_permission(entity_id, page_id, for_update=True):
                 logger.warning(f"实体 {entity_id} 已有页面 {page_id} 的权限")
                 return True
             
@@ -129,6 +133,10 @@ class PermissionAssignmentService:
             bool: 是否移除成功
         """
         try:
+            if not self.repo.get_entity_by_id(entity_id, for_update=True):
+                return False
+            if not self.repo.get_active_page_by_id(page_id):
+                return False
             success = self.repo.delete_permission(entity_id, page_id)
             if success:
                 logger.info(f"移除了实体 {entity_id} 对页面 {page_id} 的权限")
@@ -152,10 +160,9 @@ class PermissionAssignmentService:
             List[SystemEntity]: 实体列表
         """
         try:
-            # 查询所有有该页面权限的权限记录
-            permissions = self.db.query(SystemPermission).filter(
-                SystemPermission.page_id == page_id
-            ).all()
+            if not self.repo.get_active_page_by_id(page_id):
+                return []
+            permissions = self.repo.get_permissions_by_page_id(page_id)
             
             entities = []
             for permission in permissions:
@@ -276,9 +283,9 @@ class PermissionAssignmentService:
             bool: 是否复制成功
         """
         try:
-            # 获取源实体的有效权限（按白名单页面过滤，避免把已移除的旧页面权限复制到新实体）
-            active_page_ids = {page.id for page in self.repo.get_all_pages()}
-            source_permissions = self.get_entity_permission_ids(source_entity_id) & active_page_ids
+            if not self.repo.get_entity_by_id(source_entity_id) or not self.repo.get_entity_by_id(target_entity_id):
+                return False
+            source_permissions = self.get_entity_permission_ids(source_entity_id)
             
             if not source_permissions:
                 logger.warning(f"源实体 {source_entity_id} 没有任何权限")
@@ -314,19 +321,18 @@ class PermissionAssignmentService:
             
             for assignment in assignments:
                 entity_id = assignment.get("entity_id")
-                page_ids = assignment.get("page_ids", [])
+                page_ids = assignment.get("page_ids")
                 
                 if not entity_id or not page_ids:
                     error_count += 1
                     errors.append(f"无效的分配配置: {assignment}")
                     continue
                 
-                try:
-                    self.assign_pages_to_entity(entity_id, page_ids)
+                if self.assign_pages_to_entity(entity_id, page_ids):
                     success_count += 1
-                except Exception as e:
+                else:
                     error_count += 1
-                    errors.append(f"实体 {entity_id} 权限分配失败: {str(e)}")
+                    errors.append(f"实体 {entity_id} 或页面不可用")
             
             result = {
                 "success_count": success_count,

@@ -158,6 +158,7 @@ temp/
 .tmp/
 
 .next
+/frontend/tsconfig.tsbuildinfo
 
 # allow Next.js frontend libs
 !frontend/lib/

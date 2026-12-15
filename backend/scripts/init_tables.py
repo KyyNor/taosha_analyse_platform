@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-初始化训练相关表
+初始化数据库表
 """
 
 import sys

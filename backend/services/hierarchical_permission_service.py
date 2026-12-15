@@ -39,7 +39,8 @@ class HierarchicalPermissionService:
         """
         try:
             # 添加当前页面权限
-            self.assignment_service.add_page_to_entity(entity_id, page_id)
+            if not self.assignment_service.add_page_to_entity(entity_id, page_id):
+                return {"success": False, "message": "实体或页面不可用"}
 
             descendant_count = 0
 
@@ -47,10 +48,9 @@ class HierarchicalPermissionService:
                 # 递归添加所有子页面
                 descendants = self._get_all_descendants(page_id)
                 for descendant_id in descendants:
-                    self.assignment_service.add_page_to_entity(entity_id, descendant_id)
+                    if not self.assignment_service.add_page_to_entity(entity_id, descendant_id):
+                        raise ValueError("子页面不可用")
                     descendant_count += 1
-
-            self.db.commit()
 
             return {
                 "success": True,
@@ -61,12 +61,8 @@ class HierarchicalPermissionService:
             }
 
         except Exception as e:
-            self.db.rollback()
             logger.error(f"分配层级化权限失败: {str(e)}")
-            return {
-                "success": False,
-                "message": f"分配失败: {str(e)}"
-            }
+            raise
 
     def _get_all_descendants(self, page_id: str) -> Set[str]:
         """
@@ -101,6 +97,9 @@ class HierarchicalPermissionService:
             Dict: 包含departments和roles的字典
         """
         try:
+            if not self.repo.get_active_page_by_id(page_id):
+                return {"success": False, "message": "页面不可用"}
+
             # 获取页面的所有权限记录
             permissions = self.repo.get_permissions_by_page_id(page_id)
 

@@ -63,10 +63,6 @@ class ConfigManager:
             debug: bool = self._config_data.get('app', {}).get('debug', True)
             workers: int = self._config_data.get('app', {}).get('workers', True)
 
-            # 数据库配置
-            database_dir: Path = Path(self._config_data.get('database', {}).get('dir', './database'))
-            duckdb_path: str = self._config_data.get('database', {}).get('duckdb_path', './database/taosha.duckdb')
-
             taosha_secret_key: str = self._config_data.get('secret_key', 'default_secret_key_for_development')
 
             # 元数据配置
@@ -80,8 +76,7 @@ class ConfigManager:
             taosha_db_mysql_password: str = self._config_data.get('taosha_db', {}).get('mysql', {}).get('password', '')
             taosha_db_mysql_charset: str = self._config_data.get('taosha_db', {}).get('mysql', {}).get('charset', 'utf8mb4')
 
-            # 查询引擎配置
-            query_engine_type: str = self._config_data.get('query_engine', {}).get('service_type', 'spark')
+            # 查询引擎配置（仅保留 FraudHunter Spark JDBC 所需配置）
             query_engine_spark_jdbc_driver_class: str = self._config_data.get('query_engine', {}).get('spark', {}).get('jdbc_driver_class', 'org.apache.hive.jdbc.HiveDriver')
             query_engine_spark_jdbc_url: str = self._config_data.get('query_engine', {}).get('spark', {}).get('jdbc_url', 'jdbc:hive2://125.1.129.81:10000')
             query_engine_spark_user_name: str = self._config_data.get('query_engine', {}).get('spark', {}).get('user_name', 'bdspk')
@@ -100,105 +95,11 @@ class ConfigManager:
             pyspark_driver_memory: str = self._config_data.get('pyspark', {}).get('driver_memory', '2g')
             pyspark_extra_configs: dict = self._config_data.get('pyspark', {}).get('extra_configs', {})
 
-            
-            # OpenAI配置
-            openai_api_key: Optional[str] = os.getenv("OPENAI_API_KEY") or self._config_data.get('openai', {}).get('api_key')
-            openai_base_url: Optional[str] = os.getenv("OPENAI_BASE_URL") or self._config_data.get('openai', {}).get('base_url')
-            openai_model: str = self._config_data.get('openai', {}).get('model', 'qwen/qwen3-8b:free')
-            openai_temperature: float = self._config_data.get('openai', {}).get('temperature', 0.1)
-
-            # Embedding配置
-            embedding_type: str = self._config_data.get('embedding', {}).get('type', 'localai')  # localai 或 remote
-            embedding_api_key: Optional[str] = os.getenv("EMBEDDING_API_KEY") or self._config_data.get('embedding', {}).get('api_key')
-            embedding_base_url: Optional[str] = os.getenv("EMBEDDING_BASE_URL") or self._config_data.get('embedding', {}).get('base_url')
-            embedding_model: str = self._config_data.get('embedding', {}).get('model', 'bge-large-zh-v1.5')
-            embedding_dimensions: int = self._config_data.get('embedding', {}).get('dimensions', 1024)
-            embedding_reranker_model: str = self._config_data.get('embedding', {}).get('reranker_model', 'bge-reranker-v2-m3')
-
-            # Browserless配置
-            browserless_url: str = self._config_data.get('browserless', {}).get('url', 'ws://localhost:3001')
-            browserless_token: Optional[str] = self._config_data.get('browserless', {}).get('token')
-            browserless_viewport_width: int = self._config_data.get('browserless', {}).get('browser', {}).get('viewport', {}).get('width', 1920)
-            browserless_viewport_height: int = self._config_data.get('browserless', {}).get('browser', {}).get('viewport', {}).get('height', 1080)
-            browserless_screenshot_save_path: str = self._config_data.get('browserless', {}).get('screenshot', {}).get('save_path', './screenshots')
-
-            # LLM配置
-            llm_temperature: float = self._config_data.get('llm', {}).get('temperature', 0.7)
-
-            # 向量存储配置
-            vector_store_collection_name: str = self._config_data.get('vector_store', {}).get('collection_name', 'taosha_knowledge')
-
-            # Qdrant配置
-            qdrant_url: Optional[str] = os.getenv("QDRANT_URL") or self._config_data.get('vector_store', {}).get('qdrant', {}).get('url')
-            qdrant_api_key: Optional[str] = os.getenv("QDRANT_API_KEY") or self._config_data.get('vector_store', {}).get('qdrant', {}).get('api_key')
-            qdrant_timeout: int = self._config_data.get('vector_store', {}).get('qdrant', {}).get('timeout', 30)
-
             # 日志配置
             log_level: str = self._config_data.get('logging', {}).get('level', 'INFO')
             log_rotation: str = self._config_data.get('logging', {}).get('rotation', '10 MB')
             log_retention: str = self._config_data.get('logging', {}).get('retention', '7 days')
             log_compression: str = self._config_data.get('logging', {}).get('compression', 'gz')
-
-            # 跟踪配置
-            tracing_type: Optional[str] = self._config_data.get('tracing', {}).get('tracing_type')
-            langfuse_public_key: Optional[str] = os.getenv("LANGFUSE_PUBLIC_KEY") or self._config_data.get('tracing', {}).get('langfuse_public_key')
-            langfuse_secret_key: Optional[str] = os.getenv("LANGFUSE_SECRET_KEY") or self._config_data.get('tracing', {}).get('langfuse_secret_key')
-            langfuse_host: Optional[str] = os.getenv("LANGFUSE_HOST") or self._config_data.get('tracing', {}).get('langfuse_host')
-
-            disk_cache_path: Optional[str] = self._config_data.get('disk_cache', {}).get('paht', './cache')
-
-            # 元数据同步配置
-            metadata_sync_enabled: bool = self._config_data.get('metadata_sync', {}).get('enabled', False)
-
-            # 源数据库配置
-            metadata_sync_source_db_host: str = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('host', 'localhost')
-            metadata_sync_source_db_port: int = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('port', 3306)
-            metadata_sync_source_db_database: str = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('database', 'source_metadata')
-            metadata_sync_source_db_user: str = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('user', 'root')
-            metadata_sync_source_db_password: str = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('password', '')
-            metadata_sync_source_db_charset: str = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('charset', 'utf8mb4')
-            metadata_sync_source_db_connection_timeout: int = self._config_data.get('metadata_sync', {}).get('source_db', {}).get('connection_timeout', 30)
-
-            # 同步SQL
-            metadata_sync_sql: str = self._config_data.get('metadata_sync', {}).get('sync_sql', '')
-
-            # 同步选项
-            metadata_sync_case_sensitive: bool = self._config_data.get('metadata_sync', {}).get('options', {}).get('case_sensitive', False)
-            metadata_sync_max_retries: int = self._config_data.get('metadata_sync', {}).get('options', {}).get('max_retries', 3)
-            metadata_sync_retry_delay: float = self._config_data.get('metadata_sync', {}).get('options', {}).get('retry_delay', 1.0)
-
-            # FineReport配置
-            fine_report_login_url: str = self._config_data.get('fine_report', {}).get('login_url', 'http://localhost:8075/webroot/decision/login')
-            fine_report_user_name: Optional[str] = os.getenv("FINE_REPORT_USER_NAME") or self._config_data.get('fine_report', {}).get('user_name')
-            fine_report_password: Optional[str] = os.getenv("FINE_REPORT_PASSWORD") or self._config_data.get('fine_report', {}).get('password')
-            fine_report_designer_urls: list = self._config_data.get('fine_report', {}).get('designer_urls', [])
-            fine_report_browser_headless: bool = self._config_data.get('fine_report', {}).get('browser', {}).get('headless', True)
-            fine_report_browser_timeout: int = self._config_data.get('fine_report', {}).get('browser', {}).get('timeout', 30000)
-            fine_report_browser_wait_timeout: int = self._config_data.get('fine_report', {}).get('browser', {}).get('wait_timeout', 5000)
-            fine_report_browser_download_path: str = self._config_data.get('fine_report', {}).get('browser', {}).get('download_path', './downloads/fine_report')
-            fine_report_browser_screenshot_path: str = self._config_data.get('fine_report', {}).get('browser', {}).get('screenshot_path', './downloads/screenshot')
-            fine_report_download_timeout: int = self._config_data.get('fine_report', {}).get('download_timeout', 60000)
-            fine_report_disable_browser_init: bool = self._config_data.get('fine_report', {}).get('disable_browser_init', False)
-
-            # FineReport报表同步配置
-            fine_report_sync_enabled: bool = self._config_data.get('fine_report_sync', {}).get('enabled', False)
-
-            # FineReport源数据库配置
-            fine_report_sync_source_db_host: str = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('host', 'localhost')
-            fine_report_sync_source_db_port: int = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('port', 3306)
-            fine_report_sync_source_db_database: str = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('database', 'fine_report_db')
-            fine_report_sync_source_db_user: str = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('user', 'root')
-            fine_report_sync_source_db_password: str = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('password', '')
-            fine_report_sync_source_db_charset: str = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('charset', 'utf8mb4')
-            fine_report_sync_source_db_connection_timeout: int = self._config_data.get('fine_report_sync', {}).get('source_db', {}).get('connection_timeout', 30)
-
-            # FineReport同步SQL
-            fine_report_sync_sql: str = self._config_data.get('fine_report_sync', {}).get('sync_sql', '')
-
-            # FineReport同步选项
-            fine_report_sync_case_sensitive: bool = self._config_data.get('fine_report_sync', {}).get('options', {}).get('case_sensitive', False)
-            fine_report_sync_max_retries: int = self._config_data.get('fine_report_sync', {}).get('options', {}).get('max_retries', 3)
-            fine_report_sync_retry_delay: float = self._config_data.get('fine_report_sync', {}).get('options', {}).get('retry_delay', 1.0)
 
             # DolphinScheduler配置
             dolphinscheduler_gateway_host: str = self._config_data.get('dolphinscheduler', {}).get('gateway', {}).get('host', '127.0.0.1')
@@ -270,12 +171,6 @@ class ConfigManager:
             fraudhunter_pg_partition_export_output_dir: str = self._config_data.get('fraudhunter', {}).get('pg_partition_export', {}).get('output_dir', '/data/taosha/indicator_data/pg_partition_export')
             fraudhunter_pg_partition_export_compression: str = self._config_data.get('fraudhunter', {}).get('pg_partition_export', {}).get('compression', 'zstd')
 
-            # GLM-OCR配置（本地服务）
-            glm_ocr_api_key: Optional[str] = os.getenv("GLM_OCR_API_KEY") or self._config_data.get('glm_ocr', {}).get('api_key', 'test-key')
-            glm_ocr_base_url: Optional[str] = os.getenv("GLM_OCR_BASE_URL") or self._config_data.get('glm_ocr', {}).get('base_url', 'http://localhost:8000')
-            glm_ocr_timeout: int = self._config_data.get('glm_ocr', {}).get('timeout', 120)
-            glm_ocr_images_path: Optional[str] = self._config_data.get('glm_ocr', {}).get('images_path', "/data/taosha/glm_ocr_images")
-
             # FraudHunter 实时数据配置
             fraudhunter_realtime_data_enabled: bool = self._config_data.get('fraudhunter', {}).get('realtime_data', {}).get('enabled', False)
             fraudhunter_realtime_data_storage_path: str = self._config_data.get('fraudhunter', {}).get('realtime_data', {}).get('storage_path', './realtime_data')
@@ -301,10 +196,6 @@ class ConfigManager:
 
             scheduler_offline_wide_table_sync: int = self._config_data.get('scheduler', {}).get('offline_wide_table_sync', 60)
             scheduler_model_runner_interval: int = self._config_data.get('scheduler', {}).get('model_runner_interval', 600)
-            scheduler_metadata_sync_interval: int = self._config_data.get('scheduler', {}).get('metadata_sync_interval', 3600)
-            scheduler_fine_report_sync_interval: int = self._config_data.get('scheduler', {}).get('fine_report_sync_interval', 3600)
-            scheduler_vector_training_interval: int = self._config_data.get('scheduler', {}).get('vector_training_interval', 1800)
-            scheduler_vector_training_max_docs_per_type: int = self._config_data.get('scheduler', {}).get('vector_training_max_docs_per_type', 5)
             scheduler_postgres_data_cleanup_cron: str = self._config_data.get('scheduler', {}).get('postgres_data_cleanup_cron', '0 3 * * *')
             scheduler_mysql_data_cleanup_cron: str = self._config_data.get('scheduler', {}).get('mysql_data_cleanup_cron', '0 3 * * *')
             scheduler_parquet_cleanup_cron: str = self._config_data.get('scheduler', {}).get('parquet_cleanup_cron', '0 4 * * *')
@@ -315,11 +206,9 @@ class ConfigManager:
                 case_sensitive = False
                 env_file = ".env"
                 env_file_encoding = "utf-8"
+                extra = "ignore"
 
         self._settings = Settings()
-
-        # 确保数据库目录存在
-        self._settings.database_dir.mkdir(parents=True, exist_ok=True)
 
     def get_settings(self) -> BaseSettings:
         """获取设置实例"""

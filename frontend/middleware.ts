@@ -105,9 +105,6 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
       }
     })
 
-    console.log("userResponse:" + userResponse.status)
-
-
     if (!userResponse.ok) {
       if (userResponse.status === 401) {
         return { valid: false, reason: 'expired_token' }
@@ -119,8 +116,6 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
     }
 
     const userInfo = await userResponse.json()
-
-    console.log("userResponse:" + JSON.stringify(userInfo, null, 2))
 
     // 2. 检查是否为管理员（完全依赖后端返回的 is_admin 字段）
     // 后端会根据实体的 is_admin 字段进行判断，不再硬编码角色名称
@@ -158,8 +153,6 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
         body: JSON.stringify({ page_path: pagePath })
       })
 
-      console.log("permissionResponse:" + permissionResponse.status)
-
       if (!permissionResponse.ok) {
         console.error(`Permission check failed: ${permissionResponse.status}`)
         // 权限检查API失败时，采用安全优先策略：拒绝访问
@@ -173,8 +166,6 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
       }
 
       const permissionData = await permissionResponse.json()
-
-      console.log("permissionResponse:" + JSON.stringify(permissionData, null, 2))
 
       // 统一reason为标准code，确保info页面能正确显示提示
       // 优先使用后端返回的reason，如果没有则使用默认值
@@ -195,8 +186,8 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
         reason: finalReason
       }
 
-    } catch (error) {
-      console.error('Permission check API error:', error)
+    } catch {
+      console.error('Permission check API error')
       // API调用失败时，采用安全优先策略：拒绝访问
       return {
         valid: true,
@@ -207,8 +198,8 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
       }
     }
 
-  } catch (error) {
-    console.error('Token validation error:', error)
+  } catch {
+    console.error('Token validation error')
     return { valid: false, reason: 'invalid_token' }
   }
 }
@@ -218,7 +209,7 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
  */
 function createInfoRedirect(request: NextRequest, reason: string, userInfo?: any): NextResponse {
   const url = new URL(request.url)
-  const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
+  const basePath = request.nextUrl.basePath || process.env.NEXT_PUBLIC_BASE_PATH || ''
   url.pathname = `${basePath}/info`
   url.search = '' // 清除现有的查询参数
   url.searchParams.set('reason', reason)
@@ -249,7 +240,6 @@ function createRedirectWithTokenCookie(request: NextRequest, token: string, targ
 
   // 创建重定向响应
   const response = NextResponse.redirect(url)
-  console.log("redirect to url:" + url)
 
   // 设置token到cookie（7天过期）
   const expires = new Date()
@@ -266,8 +256,6 @@ function createRedirectWithTokenCookie(request: NextRequest, token: string, targ
     secure: isSecure, // 根据协议动态判断，不依赖NODE_ENV
     sameSite: 'lax'
   })
-  console.log("respose cookies auth_token: " + token)
-  console.log("cookie secure flag: " + isSecure + " (protocol: " + protocol + ")")
 
   return response
 }
@@ -295,7 +283,6 @@ export async function middleware(request: NextRequest) {
   if (fromSearchParam) {
     // 验证token
     const result = await checkTokenAndPermission(token, pathname)
-    console.log("check token permission result[SearchParam]:" + JSON.stringify(result, null, 2))
 
     if (!result.valid) {
       return createInfoRedirect(request, result.reason!, result.userInfo)
@@ -312,7 +299,6 @@ export async function middleware(request: NextRequest) {
 
   // 验证token并检查权限
   const result = await checkTokenAndPermission(token, pathname)
-  console.log("check token permission result[NotSearchParam]:" + JSON.stringify(result, null, 2))
 
   if (!result.valid) {
     return createInfoRedirect(request, result.reason!, result.userInfo)
@@ -347,6 +333,7 @@ export async function middleware(request: NextRequest) {
  */
 export const config = {
   matcher: [
+    '/',
     /*
      * 匹配所有路径，除了：
      * - api routes (以 /api/ 开头)

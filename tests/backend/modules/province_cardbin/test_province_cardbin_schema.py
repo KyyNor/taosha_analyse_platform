@@ -4,9 +4,9 @@ tests/backend/modules/province_cardbin/test_province_cardbin.py
 单元测试：对标文档用例 PCB 系列（省市卡BIN维表维护）
 
 背景说明（代码调研摘要）：
-    API路由：backend/api/metadata_routes.py 第687-782行
+    API路由：backend/api/fraudhunter/system_config_routes.py
     服务层：backend/services/fraudhunter/province_card_bin_service.py
-    Schema：  backend/api/endpoint_models.py 第212-226行（ProvinceCardBinRequest）
+    Schema：  backend/schemas/fraudhunter/system_config.py（ProvinceCardBinRequest）
     表模型：  backend/models/fraudhunter/ 之下（待确认ORM文件名）
     双写：    MySQL事务 + PostgreSQL UPSERT（ON CONFLICT，失败仅warning）
 

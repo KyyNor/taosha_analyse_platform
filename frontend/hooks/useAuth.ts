@@ -115,7 +115,7 @@ async function validateTokenAndGetUser(token: string) {
 /**
  * 主要的认证Hook
  */
-export function useAuth(): AuthState & {
+export function useAuth({ redirectOnFailure = true } = {}): AuthState & {
   login: (token: string) => Promise<boolean>
   logout: () => void
   refreshAuth: () => Promise<void>
@@ -159,7 +159,7 @@ export function useAuth(): AuthState & {
 
       if (!token) {
         updateAuthState({}, false)
-        router.push(`${getBasePath()}/info?reason=no_token`)
+        if (redirectOnFailure) router.push(`${getBasePath()}/info?reason=no_token`)
         return
       }
 
@@ -171,12 +171,12 @@ export function useAuth(): AuthState & {
       } else {
         tokenManager.clear()
         updateAuthState({}, false)
-        router.push(`${getBasePath()}/info?reason=invalid_token`)
+        if (redirectOnFailure) router.push(`${getBasePath()}/info?reason=invalid_token`)
       }
     }
 
     initAuth()
-  }, [router])
+  }, [redirectOnFailure, router])
 
   // 登录函数
   const login = useCallback(async (token: string): Promise<boolean> => {

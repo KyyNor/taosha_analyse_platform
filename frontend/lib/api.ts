@@ -100,43 +100,6 @@ export function buildApiUrl(path: string): string {
 // 默认导出 axios 实例（保持向后兼容）
 export default api;
 
-// --- History API ---
-export interface Session {
-  id: string;
-  title: string | null;
-  updated_at: string;
-}
-
-export interface MessageResponse {
-  id: string;
-  role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string;
-  type: string;
-  created_at: string;
-  meta_info?: any;
-}
-
-export const chatApi = {
-  getHistory: async (userId: string) => {
-    const res = await api.get<Session[]>(`/agents/history`, { params: { user_id: userId } });
-    return res.data;
-  },
-
-  getSessionMessages: async (sessionId: string) => {
-    const res = await api.get<MessageResponse[]>(`/agents/history/${sessionId}`);
-    return res.data;
-  },
-
-  deleteSession: async (sessionId: string, userId: string) => {
-    await api.delete(`/agents/history/${sessionId}`, { params: { user_id: userId } });
-  },
-
-  createSession: async (userId: string) => {
-    const res = await api.post<Session>(`/agents/history`, { user_id: userId });
-    return res.data;
-  }
-};
-
 // API响应接口
 export interface ApiResponse<T = any> {
   data?: T

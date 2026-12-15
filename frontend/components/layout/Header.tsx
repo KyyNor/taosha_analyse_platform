@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
-import { useMemo, useState, useEffect } from "react";
+import { useMemo, useState } from "react";
 import { User, Building, Shield } from "lucide-react";
 
 type NavItem = {
@@ -25,7 +25,7 @@ type NavItem = {
 } | {
   type: 'dropdown';
   label: string;
-  requiredPath?: string;  // 需要的页面路径权限（可选，用于整个菜单）
+  adminOnly?: boolean;
   items: Array<
     | { type: 'link'; href: string; label: string; requiredPath?: string }
     | { type: 'separator' }
@@ -64,6 +64,7 @@ const allNavItems: NavItem[] = [
   {
     type: 'dropdown',
     label: "系统管理",
+    adminOnly: true,
     items: [
       { type: 'group', label: "权限管理" },
       { type: 'link', href: "/admin/departments", label: "部门管理", requiredPath: "/admin/departments" },
@@ -150,41 +151,56 @@ function UserInfoPopover({ user }: { user: { user_name: string; user_id: string;
   );
 }
 
-// 辅助函数：过滤导航项的子项
 function filterDropdownItems(items: DropdownNavItem['items'], accessiblePages: string[]): DropdownNavItem['items'] {
-  return items.filter(subItem => {
-    if (subItem.type === 'separator' || subItem.type === 'group') {
-      return true
+  const visibleItems: DropdownNavItem['items'] = []
+  let group: Extract<DropdownNavItem['items'][number], { type: 'group' }> | undefined
+  let separatorPending = false
+
+  for (const item of items) {
+    if (item.type === 'separator') {
+      separatorPending = visibleItems.length > 0
+      group = undefined
+    } else if (item.type === 'group') {
+      group = item
+    } else if (!item.requiredPath || accessiblePages.includes(item.requiredPath)) {
+      if (separatorPending) visibleItems.push({ type: 'separator' })
+      if (group) visibleItems.push(group)
+      visibleItems.push(item)
+      separatorPending = false
+      group = undefined
     }
-    if (subItem.type === 'link') {
-      return !subItem.requiredPath || accessiblePages.includes(subItem.requiredPath)
+  }
+  return visibleItems
+}
+
+function getVisibleNavItems(accessiblePages: string[], isAdmin: boolean): NavItem[] {
+  return allNavItems.flatMap<NavItem>(item => {
+    if (item.type === 'link') {
+      return !item.requiredPath || accessiblePages.includes(item.requiredPath) ? [item] : []
     }
-    return true
+    if (item.adminOnly && !isAdmin) return []
+
+    const items = filterDropdownItems(item.items, accessiblePages)
+    return items.length ? [{ ...item, items }] : []
   })
+}
+
+export function getFirstAccessibleNavLink(accessiblePages: string[], isAdmin: boolean) {
+  for (const item of getVisibleNavItems(accessiblePages, isAdmin)) {
+    if (item.type === 'link') return item
+    const link = item.items.find(subItem => subItem.type === 'link')
+    if (link?.type === 'link') return link
+  }
 }
 
 export default function Header() {
   const { isAuthenticated, isAdmin, user, accessiblePages } = useAuth();
 
-  const visibleNavItems = useMemo(() => {
-    return allNavItems.filter(item => {
-      if (item.type === 'link') {
-        return !item.requiredPath || accessiblePages.includes(item.requiredPath)
-      }
+  const visibleNavItems = useMemo(
+    () => getVisibleNavItems(accessiblePages, isAdmin),
+    [accessiblePages, isAdmin]
+  )
 
-      if (item.type === 'dropdown') {
-        const visibleSubItems = filterDropdownItems(item.items, accessiblePages)
-        const hasVisibleLinks = visibleSubItems.some(subItem => subItem.type === 'link')
-
-        if (!hasVisibleLinks) return false
-
-        return { ...item, items: visibleSubItems }
-      }
-
-      return true
-    })
-  }, [accessiblePages])
-  
   const renderNavItem = (item: NavItem) => {
     if (item.type === 'link') {
       return (

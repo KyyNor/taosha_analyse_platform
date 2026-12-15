@@ -49,3 +49,18 @@
 - 后端测试：582 passed、31 skipped、0 failed，45 warnings；审计用时 24.75 秒。跳过项为明确标记的端到端或真实数据库集成占位测试。
 - 前端 TypeScript 检查：`tsc --noEmit --incremental false` 通过，0 错误。
 - 前端生产构建基线（本 PR 实测，旧页面尚未删除）：`npm run build`（Next.js 14.2.33）通过，静态页面 41/41 生成成功，First Load JS shared by all 为 `87.6 kB`，`.next` 产物总目录体积 `380M`。
+
+## 清理前后对比数据（PR 1–PR 3 完成后实测）
+
+| 指标 | 清理前基线（`01e6f68`） | 清理后（PR 3 实测） | 变化说明 |
+|---|---:|---:|---|
+| Python 主依赖（`pyproject.toml`） | 50 项 | 27 项 | 移除 23 项旧问数依赖；`httpx` 迁至 `dev`；显式补齐此前隐式传递依赖 `cachetools` |
+| Python 开发依赖（`[dependency-groups].dev`） | 1 项 | 2 项 | `pytest` + `httpx` |
+| Python 锁文件（`requirements-lock.txt`） | 203 包（696 行） | 53 包（130 行） | 减少 150 个锁定包（-73.9%） |
+| 前端 `dependencies` / `devDependencies` | 40 / 10（合计 50） | 34 / 9（合计 43） | 移除 7 项旧问数依赖及失效 `build:charts` 脚本 |
+| 后端 OpenAPI 保留路由数 | — | 84 条（0 条旧路由） | 含 `/fraudhunter/indicator-query/*` 3 条核心路由 |
+| 后端全量单测（干净 `.venv`） | 582 passed / 31 skipped / 0 failed | 593 passed / 31 skipped / 0 failed | 0 失败；新增权限白名单、路由与配置向后兼容测试 |
+| 前端 TypeScript 检查 | 0 错误 | 0 错误 | `tsc --noEmit --incremental false` 通过 |
+| 前端静态页数 / 总路由数 | 41 静态页 | 25 静态页（总计 29 路由：25 Static + 4 Dynamic） | 移除旧问数/元数据/OCR 页面路由 |
+| 前端 First Load JS shared by all | 87.6 kB | 87.5 kB | 共享 chunk 略有下降 |
+| 前端 `.next` 构建产物体积 | 380M | 294M | 减少 86M（-22.6%） |
