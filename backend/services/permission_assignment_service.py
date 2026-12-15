@@ -323,7 +323,7 @@ class PermissionAssignmentService:
                 entity_id = assignment.get("entity_id")
                 page_ids = assignment.get("page_ids")
                 
-                if not entity_id or page_ids is None:
+                if not entity_id or not page_ids:
                     error_count += 1
                     errors.append(f"无效的分配配置: {assignment}")
                     continue

@@ -112,7 +112,7 @@ def test_empty_catalog_and_failed_insert_preserve_existing_grants(permissions, m
 
     target_before = grants("target")
     result = client.post("/permissions/assign/bulk", json={"assignments": [
-        {"entity_id": "target", "page_ids": []},
+        {"entity_id": "target", "page_ids": ["query"]},
         {"entity_id": "mixed", "page_ids": ["alert"]},
     ]})
     assert result.status_code == 500
@@ -120,7 +120,7 @@ def test_empty_catalog_and_failed_insert_preserve_existing_grants(permissions, m
     assert grants("target") == target_before
 
 
-def test_bulk_and_copy_preserve_history(permissions):
+def test_copy_preserves_history(permissions):
     client, grants, _, _ = permissions
     target = grants("target")
     assert client.post("/permissions/copy/old-only/target").status_code == 200
@@ -129,14 +129,43 @@ def test_bulk_and_copy_preserve_history(permissions):
     assert grants("target").keys() == {"legacy", "query"}
     assert grants("target")["legacy"] == target["legacy"]
 
+
+@pytest.mark.parametrize("invalid_assignment", [
+    {"entity_id": "mixed", "page_ids": []},
+    {"entity_id": "mixed", "page_ids": ["query", "legacy"]},
+    {"entity_id": "mixed", "page_ids": ["missing"]},
+    {"entity_id": "", "page_ids": ["alert"]},
+])
+def test_bulk_rejects_invalid_items_and_applies_valid_items(permissions, invalid_assignment):
+    client, grants, _, _ = permissions
+    mixed = grants("mixed")
+    target = grants("target")
     result = client.post("/permissions/assign/bulk", json={"assignments": [
-        {"entity_id": "mixed", "page_ids": ["legacy"]},
-        {"entity_id": "target", "page_ids": []},
+        invalid_assignment,
+        {"entity_id": "target", "page_ids": ["query"]},
     ]})
     assert result.status_code == 200
     assert result.json()["success_count"] == result.json()["error_count"] == 1
-    assert grants("target") == {"legacy": target["legacy"]}
-    assert grants("mixed").keys() == {"legacy", "query"}
+    assert grants("mixed") == mixed
+    assert grants("target").keys() == {"legacy", "query"}
+    assert grants("target")["legacy"] == target["legacy"]
+
+
+@pytest.mark.parametrize("invalid_assignment", [
+    {"entity_id": "mixed"},
+    {"entity_id": "mixed", "page_ids": "query"},
+])
+def test_bulk_rejects_malformed_request_without_writing(permissions, invalid_assignment):
+    client, grants, _, _ = permissions
+    mixed = grants("mixed")
+    target = grants("target")
+    result = client.post("/permissions/assign/bulk", json={"assignments": [
+        {"entity_id": "target", "page_ids": ["query"]},
+        invalid_assignment,
+    ]})
+    assert result.status_code == 422
+    assert grants("mixed") == mixed
+    assert grants("target") == target
 
 
 @pytest.mark.parametrize("page_id", ["legacy", "missing"])
