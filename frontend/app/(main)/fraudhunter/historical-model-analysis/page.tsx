@@ -14,8 +14,8 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { LineChart } from "@/components/generative_ui/LineChart";
-import { LineChartSkeleton } from "@/components/generative_ui/LineChart";
+import { LineChart } from "@/components/charts/LineChart";
+import { LineChartSkeleton } from "@/components/charts/LineChart";
 import { ModelMultiSelect } from "@/components/fraudhunter/alert/ModelMultiSelect";
 import { alertControlRecordService } from "@/lib/services/fraudhunter/alertControlRecordService";
 import type {

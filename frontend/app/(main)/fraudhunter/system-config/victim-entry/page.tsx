@@ -6,7 +6,7 @@ import {
   updateVictimEntry,
   importVictimEntries,
   VictimEntryRecord,
-} from "@/lib/services/metadataService";
+} from "@/lib/services/fraudhunter/systemConfigService";
 import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";

@@ -16,6 +16,9 @@ const PUBLIC_PATHS = [
   '/fonts'
 ]
 
+// 默认首页路径（根路径 '/' 鉴权通过后统一重定向至此页，由目标页承担 RBAC 权限校验）
+const DEFAULT_HOME_PATH = '/fraudhunter/alert-control-records'
+
 // 管理员专用路径
 const ADMIN_PATHS = [
   '/admin/departments',
@@ -29,6 +32,21 @@ const ADMIN_PATHS = [
  */
 function isPublicPath(pathname: string): boolean {
   return PUBLIC_PATHS.some(path => pathname.startsWith(path))
+}
+
+/**
+ * 检查路径是否为根路径
+ */
+function isRootPath(pathname: string): boolean {
+  return pathname === '/' || pathname === ''
+}
+
+/**
+ * 构建包含 basePath 的默认首页目标路径
+ */
+function getHomeTargetPath(request: NextRequest): string {
+  const basePath = request.nextUrl.basePath || process.env.NEXT_PUBLIC_BASE_PATH || ''
+  return `${basePath}${DEFAULT_HOME_PATH}`
 }
 
 /**
@@ -107,6 +125,16 @@ async function checkTokenAndPermission(token: string, pagePath: string): Promise
     // 2. 检查是否为管理员（完全依赖后端返回的 is_admin 字段）
     // 后端会根据实体的 is_admin 字段进行判断，不再硬编码角色名称
     const isAdmin = userInfo.is_admin === true
+
+    // 2.5 根路径在 token 校验通过后直接放行给后续重定向，跳过对 '/' 的 check-access 调用
+    if (isRootPath(pagePath)) {
+      return {
+        valid: true,
+        isAdmin,
+        hasPageAccess: true,
+        userInfo
+      }
+    }
 
     // 3. 如果是管理员路径，直接检查管理员权限
     if (isAdminPath(pagePath)) {
@@ -273,6 +301,11 @@ export async function middleware(request: NextRequest) {
       return createInfoRedirect(request, result.reason!, result.userInfo)
     }
 
+    // 根路径在设置 cookie 的同时直接重定向到默认首页，避免丢 cookie 或被 '/' 鉴权拦截
+    if (isRootPath(pathname)) {
+      return createRedirectWithTokenCookie(request, token, getHomeTargetPath(request))
+    }
+
     // token有效，设置cookie并重定向到当前页面（去掉token参数）
     return createRedirectWithTokenCookie(request, token)
   }
@@ -283,6 +316,13 @@ export async function middleware(request: NextRequest) {
 
   if (!result.valid) {
     return createInfoRedirect(request, result.reason!, result.userInfo)
+  }
+
+  // 根路径在 token 有效后直接重定向到默认首页，由目标页承担 RBAC 权限校验
+  if (isRootPath(pathname)) {
+    const url = new URL(request.url)
+    url.pathname = getHomeTargetPath(request)
+    return NextResponse.redirect(url)
   }
 
   // 如果是管理员路径但用户不是管理员
